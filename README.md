@@ -166,8 +166,12 @@ nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo tes
 The test starts `jackd` with a dummy driver, 96 kHz, 64-frame buffers, and a unique
 `qa-test-<pid>` server name. A child test process receives `JACK_DEFAULT_SERVER`;
 the parent process never changes its environment. The test never connects to,
-reconfigures, or stops the user's server. Its guard stops and waits for its own
-server on exit, including test failure.
+reconfigures, or stops the user's server. Its guard sends SIGTERM to its own
+server and waits up to five seconds for exit, including test failure. This lets
+JACK2 release one of its eight server-registry slots. SIGKILL is only a timeout
+fallback; a forced exit is reported as a test failure. The server-exit check also
+uses SIGTERM: clients still receive the same shutdown callback as a server death,
+without leaving a registry slot occupied.
 
 Checks include server-owned format, rate mismatch errors, no auto-connect,
 sample-exact self-loop feedback with one block of delay, stop/restart and callback
@@ -181,3 +185,7 @@ processing under an allocation-checking allocator.
 For PipeWire, the server quantum still controls callback size. Configure the
 PipeWire graph's rate and quantum outside this library, then verify `Stream::info()`.
 This crate does not override global PipeWire settings.
+
+`performance_cores()` reads the macOS performance-core count off the audio
+thread. It uses `hw.perflevel0.physicalcpu` on Apple Silicon and falls back to
+`hw.physicalcpu` on Intel. It returns `None` on Linux or when the query fails.

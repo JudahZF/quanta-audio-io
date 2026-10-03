@@ -536,6 +536,19 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
 #[global_allocator]
 static TEST_ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
+/// Performance-core count on macOS, or None when the OS does not report it.
+/// Call this off the audio thread.
+pub fn performance_cores() -> Option<u16> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::performance_cores()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

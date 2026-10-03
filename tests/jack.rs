@@ -6,6 +6,7 @@ use quanta_audio_io::{
     enumerate_devices,
 };
 use std::{
+    io,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -23,10 +24,30 @@ mod allocator;
 static ALLOCATOR: allocator::CountingAllocator = allocator::CountingAllocator;
 
 struct Server(Child);
+
+impl Server {
+    fn stop(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // JACK2 must run its shutdown cleanup to release the server-registry slot.
+        let pid = self.0.id().to_string();
+        let signal = Command::new("kill").args(["-TERM", &pid]).status()?;
+        if !signal.success() {
+            return Err(io::Error::other(
+                "could not stop the private JACK server with SIGTERM",
+            ));
+        }
+        self.0.wait()?;
+        Ok(())
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(error) = self.stop() {
+            eprintln!("private JACK server cleanup failed: {error}");
+        }
     }
 }
 
@@ -89,6 +110,9 @@ fn private_jack_server() {
         .env("QA_JACK_SERVER_PID", server.0.id().to_string())
         .status()
         .unwrap();
+    server
+        .stop()
+        .expect("private JACK server must exit after SIGTERM");
     assert!(
         result.success(),
         "JACK client checks failed; server log: {}",
@@ -358,6 +382,8 @@ fn client_checks() {
     assert_eq!(stopped_counters.snapshot().state, StreamState::Stopped);
 
     // Stop only this test's server by its parent's exact child PID.
+    // SIGTERM exercises the same client shutdown callback as server death, while
+    // letting JACK2 release its server-registry slot.
     let pid = std::env::var("QA_JACK_SERVER_PID").unwrap();
     assert!(
         Command::new("kill")

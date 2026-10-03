@@ -715,3 +715,42 @@ pub(crate) mod macos {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn performance_cores() -> Option<u16> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+    }
+    // Apple Silicon reports its performance cluster as perflevel0.
+    // Intel Macs have no perflevel key; physicalcpu avoids SMT siblings.
+    for name in [c"hw.perflevel0.physicalcpu", c"hw.physicalcpu"] {
+        let mut count: c_int = 0;
+        let mut length = std::mem::size_of_val(&count);
+        // SAFETY: name is terminated, count and length are writable for the call.
+        // Null new with zero length makes this a read-only query.
+        let result = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                (&raw mut count).cast(),
+                &raw mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result == 0
+            && length == std::mem::size_of_val(&count)
+            && let Ok(count) = u16::try_from(count)
+            && count > 0
+        {
+            return Some(count);
+        }
+    }
+    None
+}
