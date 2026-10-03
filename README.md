@@ -1,0 +1,183 @@
+# quanta-audio-io
+
+Local audio device I/O for Quanta apps. Lambda uses it first; Superposition can
+use the same device layer later. The library is MIT OR Apache-2.0 licensed.
+It does not contain a mixer, plug-in host, network transport, or async runtime.
+
+## Backends
+
+- **Linux:** the `jack` crate and the JACK API. Works with JACK2 and compatible
+  JACK implementations such as PipeWire's JACK library. Device discovery reports
+  the selected server and its physical capture/playback ports, not a hardware
+  device catalogue. The library never starts a JACK server automatically.
+- **macOS:** a direct AUHAL C shim, adapted from Superposition's
+  `crates/sp-audio-io-macos/src/audio_io.c`. A stream uses one device for both
+  directions; it does not build aggregate devices. Capture uses `AudioUnitRender`.
+  Input-only and output-only configurations are also supported in the code.
+
+**macOS status:** Rust is type-checked on Linux for `aarch64-apple-darwin`.
+The C shim has not been compiled or run on a Mac. Hardware operation, workgroup
+membership, device changes, and long-run callback retirement still need Mac
+validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
+skips the C shim with a build warning. It is not a cross-linked executable or proof
+that the C shim works.
+
+**Known listener-retirement risk:** the inherited property-listener callback counts
+calls after entry. A call can enter before it increments the counter, so removal
+plus a zero counter does not prove that the context is no longer in use. Apple's
+listener-removal API does not document an in-flight drain. Mac validation must
+stress device unplug followed by immediate stream drop. Before production use,
+move these listeners to blocks on an owned serial dispatch queue, remove them,
+and drain that queue before freeing the native/context cluster.
+
+## API
+
+```rust,no_run
+use quanta_audio_io::{AudioBlock, Callback, Stream, StreamConfig};
+
+struct Passthrough;
+impl Callback for Passthrough {
+    fn process(&mut self, mut block: AudioBlock<'_>) {
+        for frame in 0..block.frames() {
+            let input = block.input(0).map_or(0.0, |samples| samples[frame]);
+            if let Some(output) = block.output(0) {
+                output[frame] = input;
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), quanta_audio_io::Error> {
+    let mut stream = Stream::open(StreamConfig {
+        input_channels: 1,
+        output_channels: 1,
+        ..StreamConfig::default()
+    }, Passthrough)?;
+    let telemetry = stream.counters(); // Clone or move this handle to another thread.
+    stream.start()?;
+    let actual = stream.info();
+    // Keep the stream alive while the application runs.
+    stream.stop()?;
+    drop(stream);
+    let final_counts = telemetry.snapshot();
+    Ok(())
+}
+```
+
+`enumerate_devices()` returns identifiers, stable UIDs, names, directional channel
+counts, known nominal rate ranges, and known buffer-size ranges. Persist
+`DeviceInfo::uid` and resolve it to a current `DeviceInfo::id` at show load.
+CoreAudio UIDs distinguish devices with identical names; object IDs remain valid
+only for the life of the device object. Linux uses the JACK server name
+(`JACK_DEFAULT_SERVER`, or `default`), not a hardware interface UID. Unknown
+discovery capabilities are empty or `None`.
+
+`StreamConfig` selects a device or the default, rate, requested buffer size,
+channel counts, and JACK auto-connect. The default is 48 kHz, 128 requested frames,
+no capture, two playback channels, and auto-connect enabled. Each direction can
+have up to 64 channels. Supported blocks have 1–8192 frames.
+
+JACK owns its rate and buffer size. Opening at a different rate returns
+`Error::SampleRateMismatch`; change the server rate first. The requested buffer
+size does not change the server quantum. The stream follows buffer changes within
+its prepared limit. A rate change, oversized block, or server shutdown latches a
+failure in `Counters::snapshot().state`; open a new stream to recover. Read the
+actual format from `Stream::info()` before preparing an engine. A shutdown while
+stopped preserves `Stopped`, but the next `start()` reports `ServerShutdown`.
+
+Auto-connect pairs input ports with physical capture ports, and output ports with
+physical playback ports, in server order. It fails if there are too few physical
+ports. Set `auto_connect: false` for manual routing. `Stream::port_names()` returns
+full JACK names; `Stream::connect()` or an external JACK client can connect them.
+JACK ports become active and auto-connect at open. The adapter stays active for
+the stream's life and outputs silence while stopped; user callbacks run only after
+`start()`. A stop waits up to one second for the process thread to acknowledge that
+no user callback remains. Both manual and automatic connections survive restart.
+The library does not call `AsyncClient::deactivate()`: jack 0.13.5 leaves notification
+callbacks registered with freed handler memory after that method returns. Stream
+drop closes the client before its handlers are freed.
+
+On macOS, opening can request a device's rate and buffer size and waits for
+property-listener acknowledgment. This can change shared hardware settings.
+Failed setup does not restore earlier shared settings. A duplex default selects
+the default output device, which must also have the requested capture channels;
+select an explicit duplex device when the system defaults are separate devices.
+The AUHAL path requires the requested fixed geometry and silences callbacks if
+that geometry changes. It latches device/format failures in telemetry.
+
+`Stream::info()` reports directional latency in sample frames. This excludes
+application DSP latency. JACK reports port latency; CoreAudio reports device,
+safety-offset, and stream latency. A zero latency is also the fallback when a
+backend cannot provide latency, or when that direction is unused.
+
+`Stream::workgroup()` returns `Result<Option<Workgroup>, Error>`. `Ok(None)` means
+Linux or a missing device property; a query failure remains an error for host
+diagnostics. `Stream::real_time_priority()` reports JACK's real-time I/O priority,
+or `None` if real-time scheduling is disabled. macOS returns `None`; use its
+workgroup instead.
+`Workgroup::join_current_thread()` returns a thread-bound guard. Join before
+starting real-time processing and drop the guard on the same thread. If multiple
+memberships are permitted by the OS, leave in reverse join order. Linux membership
+is a no-op. Workgroup lookup and membership setup are control-plane operations.
+
+## Real-time and ownership rules
+
+- Call `open`, `start`, `stop`, discovery, connection, format/latency reads, and
+  stream drop off the real-time thread.
+- `Callback: Send + 'static` receives bounded planar `f32` slices. Every output
+  channel starts zeroed. Unwritten samples remain silent.
+- The sample-time counter starts at zero and continues across stop/start. It
+  advances by the number of delivered frames. Host timestamps are monotonic
+  nanoseconds with backend-specific epochs, not wall-clock time.
+- Do not allocate, free, lock, block, perform I/O, or panic in a callback. A panic
+  at the macOS C boundary aborts; the JACK adapter stops the client on a panic.
+- Callback buffers are prepared at open. Processing does not resize them.
+- Counter handles use lock-free atomics. They remain readable after stream drop.
+  Counter fields are independent reads, not a coherent multi-counter transaction.
+- A successful stop waits for user callbacks and retains the callback for restart.
+  Drop retires native callbacks before the callback object is dropped. If AUHAL
+  cannot prove retirement, it intentionally leaks the native unit and all callback
+  contexts together. It does not free an object that CoreAudio could still call.
+- Production unsafe Rust is confined to `src/ffi.rs`; the test allocator uses
+  `tests/support/ffi.rs`. Each unsafe operation states its ownership or
+  buffer-validity proof. The C shim remains a separate native safety
+  boundary and requires Mac validation.
+
+## Build
+
+Run Cargo from this repository's root, inside the Nix dev shell. It provides
+Rust 1.95, JACK2, `jackd`, `pkg-config`, and the macOS Rust standard library target.
+On macOS, building the shim also needs Apple's SDK and `xcrun`.
+
+```sh
+nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo test
+nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo clippy -p quanta-audio-io --all-targets
+nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io-mac cargo check --target aarch64-apple-darwin --all-targets
+```
+
+## Private JACK tests
+
+The ignored integration test needs `jackd`. Run it explicitly inside the shell.
+
+```sh
+nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo test -- --include-ignored
+```
+
+The test starts `jackd` with a dummy driver, 96 kHz, 64-frame buffers, and a unique
+`qa-test-<pid>` server name. A child test process receives `JACK_DEFAULT_SERVER`;
+the parent process never changes its environment. The test never connects to,
+reconfigures, or stops the user's server. Its guard stops and waits for its own
+server on exit, including test failure.
+
+Checks include server-owned format, rate mismatch errors, no auto-connect,
+sample-exact self-loop feedback with one block of delay, stop/restart and callback
+retirement, physical port ordering and reported latency, buffer-size changes,
+server shutdown while running and after stop, stable server UIDs, failed-open
+control-thread drop, and allocation-free processing across the JACK adapter thread
+(after its first user callback), not only inside user code. Unit tests check config
+bounds, planar slice bounds and zeroing, failure latching, and full-width planar
+processing under an allocation-checking allocator.
+
+For PipeWire, the server quantum still controls callback size. Configure the
+PipeWire graph's rate and quantum outside this library, then verify `Stream::info()`.
+This crate does not override global PipeWire settings.

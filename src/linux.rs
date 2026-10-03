@@ -1,0 +1,332 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error, FailureReason, HostTimestamp,
+    Latency, MAX_BUFFER_FRAMES, Operation, PortNames, SampleRateRange, StreamConfig, StreamInfo,
+    StreamState, Workgroup, buffers::Buffers, ffi::Notifications,
+};
+use jack::{
+    AudioIn, AudioOut, Client, ClientOptions, Control, LatencyType, Port, PortFlags, ProcessScope,
+};
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn jack_error(operation: Operation, source: jack::Error) -> Error {
+    Error::Jack { operation, source }
+}
+
+pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
+    let (client, _) = Client::new("quanta_audio_discovery", ClientOptions::NO_START_SERVER)
+        .map_err(|error| jack_error(Operation::Enumerate, error))?;
+    let input_channels = client
+        .ports(
+            None,
+            Some("32 bit float mono audio"),
+            PortFlags::IS_PHYSICAL | PortFlags::IS_OUTPUT,
+        )
+        .len();
+    let output_channels = client
+        .ports(
+            None,
+            Some("32 bit float mono audio"),
+            PortFlags::IS_PHYSICAL | PortFlags::IS_INPUT,
+        )
+        .len();
+    let rate = f64::from(client.sample_rate());
+    let frames = client.buffer_size();
+    Ok(vec![DeviceInfo {
+        id: DeviceId::Jack,
+        uid: std::env::var("JACK_DEFAULT_SERVER").unwrap_or_else(|_| "default".into()),
+        name: "JACK server".into(),
+        input_channels: u32::try_from(input_channels).map_err(|_| Error::UnsupportedFormat)?,
+        output_channels: u32::try_from(output_channels).map_err(|_| Error::UnsupportedFormat)?,
+        sample_rates: vec![SampleRateRange {
+            minimum: rate,
+            maximum: rate,
+        }],
+        buffer_sizes: Some(BufferSizeRange {
+            minimum: frames,
+            maximum: frames,
+        }),
+        is_default_input: true,
+        is_default_output: true,
+    }])
+}
+
+#[derive(Default)]
+struct StopHandshake {
+    requested: AtomicU64,
+    acknowledged: AtomicU64,
+}
+
+struct Handler {
+    callback: Box<dyn Callback>,
+    inputs: Vec<Port<AudioIn>>,
+    outputs: Vec<Port<AudioOut>>,
+    buffers: Buffers,
+    counters: Counters,
+    stop: Arc<StopHandshake>,
+    sample_time: u64,
+}
+
+impl jack::ProcessHandler for Handler {
+    fn process(&mut self, client: &Client, scope: &ProcessScope) -> Control {
+        // Acquire the epoch before the state. A new epoch publishes the stopped state.
+        let stop_epoch = self.stop.requested.load(Ordering::Acquire);
+        let frames = scope.n_frames() as usize;
+        self.counters
+            .0
+            .frames
+            .store(scope.n_frames(), Ordering::Relaxed);
+        if frames == 0 || frames > MAX_BUFFER_FRAMES as usize {
+            self.counters.fail(FailureReason::BufferTooLarge);
+        }
+        if self.counters.0.state.load(Ordering::Acquire) != 1 {
+            for output in &mut self.outputs {
+                output.as_mut_slice(scope).fill(0.0);
+            }
+            // No user callback from an earlier epoch can remain on this process thread.
+            self.stop.acknowledged.store(stop_epoch, Ordering::Release);
+            return Control::Continue;
+        }
+        for (port, buffer) in self.inputs.iter().zip(&mut self.buffers.inputs) {
+            buffer[..frames].copy_from_slice(port.as_slice(scope));
+        }
+        let microseconds = scope
+            .cycle_times()
+            .map_or_else(|_| client.time(), |time| time.current_usecs);
+        self.buffers.process(
+            self.callback.as_mut(),
+            frames,
+            self.sample_time,
+            HostTimestamp {
+                nanoseconds: microseconds.saturating_mul(1000),
+            },
+        );
+        for (port, buffer) in self.outputs.iter_mut().zip(&self.buffers.outputs) {
+            port.as_mut_slice(scope).copy_from_slice(&buffer[..frames]);
+        }
+        self.sample_time = self.sample_time.wrapping_add(u64::from(scope.n_frames()));
+        self.counters.0.callbacks.fetch_add(1, Ordering::Relaxed);
+        Control::Continue
+    }
+
+    fn buffer_size(&mut self, _: &Client, frames: jack::Frames) -> Control {
+        self.counters.0.frames.store(frames, Ordering::Relaxed);
+        if frames == 0 || frames > MAX_BUFFER_FRAMES {
+            self.counters.fail(FailureReason::BufferTooLarge);
+        }
+        Control::Continue
+    }
+}
+
+pub(crate) struct Stream {
+    // Never deactivate and retain Client: jack 0.13 leaves shutdown callbacks
+    // registered with freed handler memory. AsyncClient drop closes Client first.
+    active: jack::AsyncClient<Notifications, Handler>,
+    counters: Counters,
+    stop: Arc<StopHandshake>,
+    names: PortNames,
+}
+
+impl Stream {
+    pub(crate) fn open(config: StreamConfig, callback: Box<dyn Callback>) -> Result<Self, Error> {
+        if matches!(config.device, Some(DeviceId::CoreAudio(_))) {
+            return Err(Error::WrongBackend);
+        }
+        let (client, _) = Client::new("quanta_audio", ClientOptions::NO_START_SERVER)
+            .map_err(|error| jack_error(Operation::Open, error))?;
+        let sample_rate = client.sample_rate();
+        if sample_rate != config.sample_rate {
+            return Err(Error::SampleRateMismatch {
+                requested: config.sample_rate,
+                actual: sample_rate,
+            });
+        }
+        let frames = client.buffer_size();
+        if frames == 0 || frames > MAX_BUFFER_FRAMES {
+            return Err(Error::UnsupportedFormat);
+        }
+        let mut inputs = Vec::with_capacity(usize::from(config.input_channels));
+        let mut outputs = Vec::with_capacity(usize::from(config.output_channels));
+        let mut names = PortNames::default();
+        for channel in 0..config.input_channels {
+            let port = client
+                .register_port(&format!("input_{}", channel + 1), AudioIn::default())
+                .map_err(|error| jack_error(Operation::Open, error))?;
+            names.inputs.push(
+                port.name()
+                    .map_err(|error| jack_error(Operation::Open, error))?,
+            );
+            inputs.push(port);
+        }
+        for channel in 0..config.output_channels {
+            let port = client
+                .register_port(&format!("output_{}", channel + 1), AudioOut::default())
+                .map_err(|error| jack_error(Operation::Open, error))?;
+            names.outputs.push(
+                port.name()
+                    .map_err(|error| jack_error(Operation::Open, error))?,
+            );
+            outputs.push(port);
+        }
+        let mut connections = Vec::new();
+        if config.auto_connect {
+            let capture = client.ports(
+                None,
+                Some("32 bit float mono audio"),
+                PortFlags::IS_PHYSICAL | PortFlags::IS_OUTPUT,
+            );
+            let playback = client.ports(
+                None,
+                Some("32 bit float mono audio"),
+                PortFlags::IS_PHYSICAL | PortFlags::IS_INPUT,
+            );
+            if capture.len() < inputs.len() || playback.len() < outputs.len() {
+                return Err(Error::DeviceUnavailable);
+            }
+            for (source, destination) in capture.into_iter().zip(&names.inputs) {
+                connections.push((source, destination.clone()));
+            }
+            for (source, destination) in names.outputs.iter().zip(playback) {
+                connections.push((source.clone(), destination));
+            }
+        }
+        let counters = Counters::default();
+        counters.0.frames.store(frames, Ordering::Relaxed);
+        counters.0.sample_rate.store(sample_rate, Ordering::Relaxed);
+        let stop = Arc::new(StopHandshake::default());
+        let handler = Handler {
+            callback,
+            inputs,
+            outputs,
+            buffers: Buffers::new(config.input_channels, config.output_channels),
+            counters: counters.clone(),
+            stop: stop.clone(),
+            sample_time: 0,
+        };
+        let notification = Notifications {
+            counters: counters.clone(),
+            sample_rate,
+        };
+        // JACK runs silent adapter callbacks while the public stream is stopped.
+        let active = client
+            .activate_async(notification, handler)
+            .map_err(|error| jack_error(Operation::Open, error))?;
+        let stream = Self {
+            active,
+            counters,
+            stop,
+            names,
+        };
+        for (source, destination) in connections {
+            stream.connect(&source, &destination)?;
+        }
+        Ok(stream)
+    }
+
+    pub(crate) fn start(&mut self) -> Result<(), Error> {
+        let _ = self
+            .counters
+            .0
+            .state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+        // Check after publishing Running so a concurrent shutdown cannot be missed.
+        if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
+            self.counters.fail(FailureReason::ServerShutdown);
+        }
+        match self.counters.snapshot().state {
+            StreamState::Failed(reason) => Err(Error::StreamFailed(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<(), Error> {
+        if self.counters.snapshot().state == StreamState::Stopped {
+            return Ok(());
+        }
+        self.counters.stopped();
+        let epoch = self
+            .stop
+            .requested
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while self.stop.acknowledged.load(Ordering::Acquire) != epoch {
+            if Instant::now() >= deadline {
+                self.counters.fail(FailureReason::BackendFailure);
+                return Err(Error::StreamFailed(FailureReason::BackendFailure));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn connect(&self, source: &str, destination: &str) -> Result<(), Error> {
+        if source.contains('\0') || destination.contains('\0') {
+            return Err(Error::DeviceUnavailable);
+        }
+        self.active
+            .as_client()
+            .connect_ports_by_name(source, destination)
+            .map_err(|error| jack_error(Operation::Connect, error))
+    }
+
+    pub(crate) fn info(&self) -> StreamInfo {
+        let mut input_latency = Latency::default();
+        let mut output_latency = Latency::default();
+        let client = self.active.as_client();
+        for (names, mode, latency) in [
+            (&self.names.inputs, LatencyType::Capture, &mut input_latency),
+            (
+                &self.names.outputs,
+                LatencyType::Playback,
+                &mut output_latency,
+            ),
+        ] {
+            for name in names {
+                if let Some(port) = client.port_by_name(name) {
+                    let (minimum, maximum) = port.get_latency_range(mode);
+                    latency.minimum_frames = latency.minimum_frames.max(minimum);
+                    latency.maximum_frames = latency.maximum_frames.max(maximum);
+                }
+            }
+        }
+        StreamInfo {
+            device: DeviceId::Jack,
+            sample_rate: self.counters.0.sample_rate.load(Ordering::Relaxed),
+            frames_per_buffer: self.counters.0.frames.load(Ordering::Relaxed),
+            input_latency,
+            output_latency,
+        }
+    }
+
+    pub(crate) fn counters(&self) -> Counters {
+        self.counters.clone()
+    }
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // Platform-neutral backend interface.
+    pub(crate) fn workgroup(&self) -> Result<Option<Workgroup>, Error> {
+        Ok(None)
+    }
+    pub(crate) fn real_time_priority(&self) -> Option<i32> {
+        crate::ffi::real_time_priority(self.active.as_client())
+    }
+    pub(crate) fn port_names(&self) -> &PortNames {
+        &self.names
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.counters.stopped();
+        // Field drop closes the active client before JACK frees its callback context.
+        // Do not call AsyncClient::deactivate, even after a successful stop handshake.
+    }
+}

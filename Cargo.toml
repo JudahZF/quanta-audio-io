@@ -1,0 +1,27 @@
+[package]
+name = "quanta-audio-io"
+description = "Local audio device I/O for Quanta apps: CoreAudio AUHAL on macOS, the JACK API on Linux."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Judah Fuller"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jack = "0.13.3"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
