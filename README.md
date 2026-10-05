@@ -95,7 +95,8 @@ the stream's life and outputs silence while stopped; user callbacks run only aft
 no user callback remains. Both manual and automatic connections survive restart.
 The library does not call `AsyncClient::deactivate()`: jack 0.13.5 leaves notification
 callbacks registered with freed handler memory after that method returns. Stream
-drop closes the client before its handlers are freed.
+drop closes the client before its handlers are freed. A draft upstream issue and
+fix are in [docs/upstream/](docs/upstream/rust-jack-deactivate-callbacks.md).
 
 On macOS, opening can request a device's rate and buffer size and waits for
 property-listener acknowledgment. This can change shared hardware settings.
