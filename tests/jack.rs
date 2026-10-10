@@ -406,6 +406,18 @@ fn client_checks() {
         stopped_stream.start(),
         Err(Error::StreamFailed(FailureReason::ServerShutdown))
     ));
+    // A new client while dead streams remain: jack2 frees the dead native clients,
+    // so the streams must not call JACK again, including at drop. The test's own
+    // raw client closes first; it has no such protection.
+    drop(control);
+    assert!(matches!(enumerate_devices(), Err(Error::ServerUnavailable)));
+    assert_eq!(auto_stream.info().output_latency.maximum_frames, 0);
+    assert!(auto_stream.real_time_priority().is_none());
+    let ports = auto_stream.port_names().clone();
+    assert!(matches!(
+        auto_stream.connect(&ports.outputs[0], &ports.inputs[0]),
+        Err(Error::StreamFailed(FailureReason::ServerShutdown))
+    ));
     drop(stopped_stream);
     drop(auto_stream);
     assert!(!observation.dropped_on_rt_thread.load(Ordering::Relaxed));

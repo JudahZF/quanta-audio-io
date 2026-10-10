@@ -22,9 +22,22 @@ fn jack_error(operation: Operation, source: jack::Error) -> Error {
     Error::Jack { operation, source }
 }
 
+/// Opens a client without starting a server. A missing server is
+/// [`Error::ServerUnavailable`], so apps can tell the user how to start one.
+fn open_client(name: &str, operation: Operation) -> Result<Client, Error> {
+    match Client::new(name, ClientOptions::NO_START_SERVER) {
+        Ok((client, _)) => Ok(client),
+        Err(jack::Error::ClientError(status))
+            if status.contains(jack::ClientStatus::SERVER_FAILED) =>
+        {
+            Err(Error::ServerUnavailable)
+        }
+        Err(error) => Err(jack_error(operation, error)),
+    }
+}
+
 pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
-    let (client, _) = Client::new("quanta_audio_discovery", ClientOptions::NO_START_SERVER)
-        .map_err(|error| jack_error(Operation::Enumerate, error))?;
+    let client = open_client("quanta_audio_discovery", Operation::Enumerate)?;
     let input_channels = client
         .ports(
             None,
@@ -128,9 +141,9 @@ impl jack::ProcessHandler for Handler {
 }
 
 pub(crate) struct Stream {
-    // Never deactivate and retain Client: jack 0.13 leaves shutdown callbacks
-    // registered with freed handler memory. AsyncClient drop closes Client first.
-    active: jack::AsyncClient<Notifications, Handler>,
+    // Never call AsyncClient::deactivate: jack 0.13 leaves shutdown callbacks
+    // registered with freed handler memory. `None` only inside drop.
+    active: Option<jack::AsyncClient<Notifications, Handler>>,
     counters: Counters,
     stop: Arc<StopHandshake>,
     names: PortNames,
@@ -141,8 +154,7 @@ impl Stream {
         if matches!(config.device, Some(DeviceId::CoreAudio(_))) {
             return Err(Error::WrongBackend);
         }
-        let (client, _) = Client::new("quanta_audio", ClientOptions::NO_START_SERVER)
-            .map_err(|error| jack_error(Operation::Open, error))?;
+        let client = open_client("quanta_audio", Operation::Open)?;
         let sample_rate = client.sample_rate();
         if sample_rate != config.sample_rate {
             return Err(Error::SampleRateMismatch {
@@ -221,7 +233,7 @@ impl Stream {
             .activate_async(notification, handler)
             .map_err(|error| jack_error(Operation::Open, error))?;
         let stream = Self {
-            active,
+            active: Some(active),
             counters,
             stop,
             names,
@@ -269,12 +281,22 @@ impl Stream {
         Ok(())
     }
 
+    /// The native client while its server runs. After a server shutdown, jack2
+    /// closes and frees every dead client when the process opens a new client,
+    /// so a dead stream must never call JACK again.
+    fn live_client(&self) -> Option<&Client> {
+        if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.active.as_ref().map(jack::AsyncClient::as_client)
+    }
+
     pub(crate) fn connect(&self, source: &str, destination: &str) -> Result<(), Error> {
         if source.contains('\0') || destination.contains('\0') {
             return Err(Error::DeviceUnavailable);
         }
-        self.active
-            .as_client()
+        self.live_client()
+            .ok_or(Error::StreamFailed(FailureReason::ServerShutdown))?
             .connect_ports_by_name(source, destination)
             .map_err(|error| jack_error(Operation::Connect, error))
     }
@@ -282,20 +304,22 @@ impl Stream {
     pub(crate) fn info(&self) -> StreamInfo {
         let mut input_latency = Latency::default();
         let mut output_latency = Latency::default();
-        let client = self.active.as_client();
-        for (names, mode, latency) in [
-            (&self.names.inputs, LatencyType::Capture, &mut input_latency),
-            (
-                &self.names.outputs,
-                LatencyType::Playback,
-                &mut output_latency,
-            ),
-        ] {
-            for name in names {
-                if let Some(port) = client.port_by_name(name) {
-                    let (minimum, maximum) = port.get_latency_range(mode);
-                    latency.minimum_frames = latency.minimum_frames.max(minimum);
-                    latency.maximum_frames = latency.maximum_frames.max(maximum);
+        // A dead server reports zero latency: its ports are gone.
+        if let Some(client) = self.live_client() {
+            for (names, mode, latency) in [
+                (&self.names.inputs, LatencyType::Capture, &mut input_latency),
+                (
+                    &self.names.outputs,
+                    LatencyType::Playback,
+                    &mut output_latency,
+                ),
+            ] {
+                for name in names {
+                    if let Some(port) = client.port_by_name(name) {
+                        let (minimum, maximum) = port.get_latency_range(mode);
+                        latency.minimum_frames = latency.minimum_frames.max(minimum);
+                        latency.maximum_frames = latency.maximum_frames.max(maximum);
+                    }
                 }
             }
         }
@@ -316,7 +340,7 @@ impl Stream {
         Ok(None)
     }
     pub(crate) fn real_time_priority(&self) -> Option<i32> {
-        crate::ffi::real_time_priority(self.active.as_client())
+        self.live_client().and_then(crate::ffi::real_time_priority)
     }
     pub(crate) fn port_names(&self) -> &PortNames {
         &self.names
@@ -326,7 +350,16 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.counters.stopped();
-        // Field drop closes the active client before JACK frees its callback context.
-        // Do not call AsyncClient::deactivate, even after a successful stop handshake.
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
+            // jack2 may already have freed this client (see `live_client`), and
+            // AsyncClient's drop would deactivate it. Leak the client and its
+            // callback context: the dead server never calls them again.
+            std::mem::forget(active);
+        }
+        // Otherwise AsyncClient's drop deactivates and closes the client
+        // before it frees the callback context.
     }
 }

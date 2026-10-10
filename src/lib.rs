@@ -185,6 +185,8 @@ pub enum Error {
     UnsupportedFormat,
     /// A selected device or physical port is unavailable.
     DeviceUnavailable,
+    /// No JACK server is running. The library never starts one.
+    ServerUnavailable,
     /// A failed stream cannot restart. Open a new stream instead.
     StreamFailed(FailureReason),
     /// A JACK library operation failed.
@@ -215,6 +217,7 @@ impl fmt::Display for Error {
             ),
             Self::UnsupportedFormat => f.write_str("unsupported channel count or buffer geometry"),
             Self::DeviceUnavailable => f.write_str("audio device or physical port is unavailable"),
+            Self::ServerUnavailable => f.write_str("no JACK server is running"),
             Self::StreamFailed(reason) => {
                 write!(f, "audio stream failed: {reason:?}; open a new stream")
             }
@@ -445,6 +448,7 @@ impl Stream {
         self.inner.stop()
     }
     /// Reads actual settings and latency. This is a control-thread operation.
+    /// After a JACK server shutdown, latency reads as zero.
     pub fn info(&self) -> StreamInfo {
         self.inner.info()
     }
@@ -473,6 +477,7 @@ impl Stream {
     ///
     /// # Errors
     /// Returns `WrongBackend` on macOS, or a JACK connection error on Linux.
+    /// After a JACK server shutdown, returns `StreamFailed(ServerShutdown)`.
     pub fn connect(&self, source: &str, destination: &str) -> Result<(), Error> {
         self.inner.connect(source, destination)
     }

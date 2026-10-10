@@ -10,6 +10,8 @@ It does not contain a mixer, plug-in host, network transport, or async runtime.
   JACK implementations such as PipeWire's JACK library. Device discovery reports
   the selected server and its physical capture/playback ports, not a hardware
   device catalogue. The library never starts a JACK server automatically.
+  With no server, discovery and `Stream::open` return `Error::ServerUnavailable`.
+  On a PipeWire desktop, run the app under `pw-jack` to use PipeWire's JACK library.
 - **macOS:** a direct AUHAL C shim, adapted from Superposition's
   `crates/sp-audio-io-macos/src/audio_io.c`. A stream uses one device for both
   directions; it does not build aggregate devices. Capture uses `AudioUnitRender`.
@@ -139,6 +141,10 @@ is a no-op. Workgroup lookup and membership setup are control-plane operations.
   Drop retires native callbacks before the callback object is dropped. If AUHAL
   cannot prove retirement, it intentionally leaks the native unit and all callback
   contexts together. It does not free an object that CoreAudio could still call.
+- After a JACK server shutdown, a stream never calls JACK again. When the process
+  opens a new client after a shutdown (discovery or `Stream::open`), jack2 closes and
+  frees every dead client. So drop of such a stream leaks its JACK client wrapper and
+  callback context instead of deactivating a freed client.
 - Production unsafe Rust is confined to `src/ffi.rs`; the test allocator uses
   `tests/support/ffi.rs`. Each unsafe operation states its ownership or
   buffer-validity proof. The C shim remains a separate native safety
