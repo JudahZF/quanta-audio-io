@@ -3,7 +3,8 @@
  * Origin: Judah Fuller / Superposition, MIT OR Apache-2.0.
  * This extraction keeps single-device AUHAL, property acknowledgment, capture,
  * the non-waiting writer guard, telemetry, and explicit callback retirement.
- * It has no product renderer, aggregate device, rack dispatcher, or test fake.
+ * It adds private aggregate devices of any number of devices.
+ * It has no product renderer, rack dispatcher, or test fake.
  */
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
@@ -31,7 +32,7 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "callback guards must be lock-free");
 enum QaOperation {
     QA_DISCOVER = 1, QA_RESOLVE = 2, QA_DEVICE = 3, QA_CREATE = 4,
     QA_UNIT = 5, QA_INITIALIZE = 6, QA_START = 7, QA_STOP = 8,
-    QA_RETIRE = 9, QA_WORKGROUP = 10
+    QA_RETIRE = 9, QA_WORKGROUP = 10, QA_AGGREGATE = 11
 };
 
 typedef struct { int32_t status; uint32_t operation; uint32_t retired; } QaResult;
@@ -94,8 +95,14 @@ static OSStatus qa_read(AudioDeviceID device, AudioObjectPropertySelector select
     AudioObjectPropertyAddress address = qa_address(selector, scope);
     return AudioObjectGetPropertyData(device, &address, 0, NULL, &size, value);
 }
-static OSStatus qa_channels(AudioDeviceID device, AudioObjectPropertyScope scope,
-                             uint32_t *channels) {
+/* Reads the channel count of each stream in one direction, in channel order.
+ * count is the full stream count; at most capacity counts are written. A null
+ * per_stream array only sums the channels into total. */
+static OSStatus qa_stream_channels(AudioDeviceID device, AudioObjectPropertyScope scope,
+                                   uint32_t *per_stream, uint32_t capacity,
+                                   uint32_t *count, uint32_t *total) {
+    *count = 0;
+    *total = 0;
     AudioObjectPropertyAddress address = qa_address(kAudioDevicePropertyStreamConfiguration, scope);
     UInt32 size = 0;
     OSStatus status = AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size);
@@ -108,12 +115,26 @@ static OSStatus qa_channels(AudioDeviceID device, AudioObjectPropertyScope scope
         list->mNumberBuffers > (size - offsetof(AudioBufferList, mBuffers)) / sizeof(AudioBuffer))
         status = QA_FORMAT;
     if (status == noErr) {
-        *channels = 0;
-        for (uint32_t i = 0; i < list->mNumberBuffers; ++i)
-            *channels += list->mBuffers[i].mNumberChannels;
+        *count = list->mNumberBuffers;
+        for (uint32_t i = 0; i < list->mNumberBuffers; ++i) {
+            *total += list->mBuffers[i].mNumberChannels;
+            if (per_stream != NULL && i < capacity) per_stream[i] = list->mBuffers[i].mNumberChannels;
+        }
     }
     free(list);
     return status;
+}
+static OSStatus qa_channels(AudioDeviceID device, AudioObjectPropertyScope scope,
+                             uint32_t *channels) {
+    uint32_t streams = 0;
+    return qa_stream_channels(device, scope, NULL, 0, &streams, channels);
+}
+QaResult qa_device_streams(uint32_t device, uint32_t input, uint32_t *channels,
+                           uint32_t capacity, uint32_t *count) {
+    uint32_t total = 0;
+    return qa_result(qa_stream_channels(device,
+        input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput,
+        channels, capacity, count, &total), QA_DISCOVER);
 }
 static OSStatus qa_format(AudioDeviceID device, double *rate, uint32_t *frames) {
     OSStatus status = qa_read(device, kAudioDevicePropertyNominalSampleRate,
@@ -518,29 +539,33 @@ QaResult qa_audio_open(QaAudio **result, uint32_t device, uint32_t sample_rate,
     return qa_result(noErr, 0);
 }
 
-QaResult qa_audio_device_count(uint32_t *count) {
-    AudioObjectPropertyAddress address = qa_address(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
+/* Copies an AudioObjectID array property. count is the full length; at most
+ * capacity IDs are written, so the caller can retry with a larger buffer. */
+static QaResult qa_object_list(AudioObjectID object, AudioObjectPropertySelector selector,
+                               uint32_t *ids, uint32_t capacity, uint32_t *count, uint32_t operation) {
+    *count = 0;
+    AudioObjectPropertyAddress address = qa_address(selector, kAudioObjectPropertyScopeGlobal);
     UInt32 size = 0;
-    OSStatus status = AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &size);
-    *count = status == noErr ? size / (uint32_t)sizeof(AudioDeviceID) : 0;
-    return qa_result(status, QA_DISCOVER);
+    OSStatus status = AudioObjectGetPropertyDataSize(object, &address, 0, NULL, &size);
+    if (status != noErr) return qa_result(status, operation);
+    if (size == 0) return qa_result(noErr, 0);
+    AudioObjectID *list = malloc(size);
+    if (list == NULL) return qa_result(QA_MEMORY, operation);
+    status = AudioObjectGetPropertyData(object, &address, 0, NULL, &size, list);
+    if (status == noErr) {
+        *count = size / (uint32_t)sizeof(AudioObjectID);
+        for (uint32_t i = 0; i < *count && i < capacity; ++i) ids[i] = list[i];
+    }
+    free(list);
+    return qa_result(status, operation);
 }
-QaResult qa_audio_device_at(uint32_t index, QaDevice *result) {
+QaResult qa_audio_devices(uint32_t *ids, uint32_t capacity, uint32_t *count) {
+    return qa_object_list(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, ids, capacity, count, QA_DISCOVER);
+}
+QaResult qa_audio_device_info(uint32_t device, QaDevice *result) {
     memset(result, 0, sizeof(*result));
-    AudioObjectPropertyAddress address = qa_address(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
-    UInt32 size = 0;
-    OSStatus status = AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &size);
-    if (status != noErr) return qa_result(status, QA_DISCOVER);
-    if (index >= size / sizeof(AudioDeviceID)) return qa_result(kAudio_ParamError, QA_DISCOVER);
-    AudioDeviceID *devices = malloc(size);
-    if (devices == NULL) return qa_result(QA_MEMORY, QA_DISCOVER);
-    status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, devices);
-    if (status == noErr && index >= size / sizeof(AudioDeviceID)) status = kAudio_ParamError;
-    if (status != noErr) { free(devices); return qa_result(status, QA_DISCOVER); }
-    AudioDeviceID device = devices[index];
-    free(devices);
     result->device_id = device;
-    status = qa_channels(device, kAudioObjectPropertyScopeInput, &result->input_channels);
+    OSStatus status = qa_channels(device, kAudioObjectPropertyScopeInput, &result->input_channels);
     if (status == noErr) status = qa_channels(device, kAudioObjectPropertyScopeOutput, &result->output_channels);
     if (status != noErr) return qa_result(status, QA_DISCOVER);
     AudioValueRange range = {0};
@@ -548,8 +573,8 @@ QaResult qa_audio_device_at(uint32_t index, QaDevice *result) {
         result->minimum_frames = (uint32_t)range.mMinimum;
         result->maximum_frames = (uint32_t)range.mMaximum;
     }
-    address = qa_address(kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeGlobal);
-    size = 0;
+    AudioObjectPropertyAddress address = qa_address(kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeGlobal);
+    UInt32 size = 0;
     if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size) == noErr && size != 0) {
         AudioValueRange *rates = malloc(size);
         if (rates == NULL) return qa_result(QA_MEMORY, QA_DISCOVER);
@@ -615,4 +640,74 @@ void qa_workgroup_leave(void *pointer) {
     os_workgroup_leave(membership->group, &membership->token);
     os_release(membership->group);
     free(membership);
+}
+
+/* A private aggregate: only this process sees it, and it ends with the process.
+ * devices[0] is the main sub-device and the clock. Every other sub-device uses
+ * drift compensation. Core Audio builds the device asynchronously: the caller
+ * waits until its streams appear. */
+QaResult qa_aggregate_create(const char *uid, const uint32_t *devices, uint32_t count,
+                             uint32_t *result) {
+    *result = kAudioObjectUnknown;
+    if (count == 0) return qa_result(kAudio_ParamError, QA_AGGREGATE);
+    CFMutableArrayRef subdevices = CFArrayCreateMutable(kCFAllocatorDefault, count, &kCFTypeArrayCallBacks);
+    CFMutableDictionaryRef description = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef aggregate_uid = CFStringCreateWithCString(kCFAllocatorDefault, uid, kCFStringEncodingUTF8);
+    CFStringRef main_uid = NULL;
+    QaResult outcome = qa_result(noErr, 0);
+    if (subdevices == NULL || description == NULL || aggregate_uid == NULL) {
+        outcome = qa_result(QA_MEMORY, QA_AGGREGATE);
+        goto cleanup;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        CFStringRef device_uid = NULL;
+        OSStatus status = qa_read(devices[i], kAudioDevicePropertyDeviceUID,
+            kAudioObjectPropertyScopeGlobal, &device_uid, sizeof(device_uid));
+        if (status != noErr || device_uid == NULL) {
+            if (device_uid != NULL) CFRelease(device_uid);
+            outcome = qa_result(status != noErr ? status : QA_FORMAT, QA_RESOLVE);
+            goto cleanup;
+        }
+        CFMutableDictionaryRef entry = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (entry == NULL) {
+            CFRelease(device_uid);
+            outcome = qa_result(QA_MEMORY, QA_AGGREGATE);
+            goto cleanup;
+        }
+        CFDictionarySetValue(entry, CFSTR(kAudioSubDeviceUIDKey), device_uid);
+        CFDictionarySetValue(entry, CFSTR(kAudioSubDeviceDriftCompensationKey),
+            i == 0 ? kCFBooleanFalse : kCFBooleanTrue);
+        CFArrayAppendValue(subdevices, entry);
+        CFRelease(entry);
+        if (i == 0) main_uid = device_uid;
+        else CFRelease(device_uid);
+    }
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceUIDKey), aggregate_uid);
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceNameKey), CFSTR("Quanta aggregate"));
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceSubDeviceListKey), subdevices);
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceMainSubDeviceKey), main_uid);
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceIsPrivateKey), kCFBooleanTrue);
+    CFDictionarySetValue(description, CFSTR(kAudioAggregateDeviceIsStackedKey), kCFBooleanFalse);
+    AudioObjectID aggregate = kAudioObjectUnknown;
+    OSStatus status = AudioHardwareCreateAggregateDevice(description, &aggregate);
+    if (status == noErr && aggregate == kAudioObjectUnknown) status = QA_FORMAT;
+    if (status == noErr) *result = aggregate;
+    outcome = qa_result(status, QA_AGGREGATE);
+cleanup:
+    if (main_uid != NULL) CFRelease(main_uid);
+    if (aggregate_uid != NULL) CFRelease(aggregate_uid);
+    if (description != NULL) CFRelease(description);
+    if (subdevices != NULL) CFRelease(subdevices);
+    return outcome;
+}
+/* The active sub-devices, in the order of the aggregate's streams. */
+QaResult qa_aggregate_members(uint32_t aggregate, uint32_t *ids, uint32_t capacity, uint32_t *count) {
+    return qa_object_list(aggregate, kAudioAggregateDevicePropertyActiveSubDeviceList,
+        ids, capacity, count, QA_AGGREGATE);
+}
+/* Core Audio removes the device asynchronously, after this call returns. */
+QaResult qa_aggregate_destroy(uint32_t aggregate) {
+    return qa_result(AudioHardwareDestroyAggregateDevice(aggregate), QA_AGGREGATE);
 }

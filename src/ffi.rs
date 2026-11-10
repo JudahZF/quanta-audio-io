@@ -102,16 +102,18 @@ pub(crate) mod macos {
         marker::PhantomData,
         ptr::NonNull,
         rc::Rc,
-        sync::atomic::Ordering,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, Instant},
     };
 
     use crate::{
-        BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error, FailureReason,
-        HostTimestamp, Latency, Operation, PortNames, SampleRateRange, StreamConfig, StreamInfo,
-        buffers::Buffers,
+        AggregateMember, BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error,
+        FailureReason, HostTimestamp, Latency, Operation, PortNames, SampleRateRange, StreamConfig,
+        StreamInfo, buffers::Buffers,
     };
 
     const QA_FORMAT: i32 = -70_000;
+    const QA_TIMEOUT: i32 = -70_002;
     const QA_RESOLVE: u32 = 2;
     const QA_DEVICE: u32 = 3;
 
@@ -140,6 +142,7 @@ pub(crate) mod macos {
                 8 => Operation::Stop,
                 9 => Operation::Retire,
                 10 => Operation::Workgroup,
+                11 => Operation::Aggregate,
                 _ => Operation::Enumerate,
             };
             Err(Error::Native {
@@ -150,8 +153,22 @@ pub(crate) mod macos {
     }
     #[cfg(test)]
     mod tests {
-        use super::{QA_DEVICE, QA_FORMAT, QA_RESOLVE, RawResult};
+        use super::{QA_DEVICE, QA_FORMAT, QA_RESOLVE, RawResult, streams_follow_members};
         use crate::{Error, Operation};
+
+        #[test]
+        fn aggregate_streams_must_follow_member_order() {
+            // One 64-channel stream, then one 2-channel stream.
+            assert!(streams_follow_members(&[64, 2], [64, 2]));
+            assert!(!streams_follow_members(&[64, 2], [2, 64]));
+            // A member can have several streams, or none in this direction.
+            assert!(streams_follow_members(&[32, 32, 2], [64, 0, 2]));
+            assert!(!streams_follow_members(&[32, 34], [64, 2]));
+            // Every channel belongs to a member, and every member is complete.
+            assert!(!streams_follow_members(&[64, 2], [64]));
+            assert!(!streams_follow_members(&[64], [64, 2]));
+            assert!(streams_follow_members(&[], [0, 0]));
+        }
 
         #[test]
         fn device_setup_errors_keep_their_typed_reason() {
@@ -241,8 +258,28 @@ pub(crate) mod macos {
         fn qa_audio_stop(audio: *mut c_void) -> RawResult;
         fn qa_audio_destroy(audio: *mut c_void) -> RawResult;
         fn qa_audio_info(audio: *mut c_void, info: *mut RawInfo) -> RawResult;
-        fn qa_audio_device_count(count: *mut u32) -> RawResult;
-        fn qa_audio_device_at(index: u32, result: *mut RawDevice) -> RawResult;
+        fn qa_audio_devices(ids: *mut u32, capacity: u32, count: *mut u32) -> RawResult;
+        fn qa_audio_device_info(device: u32, result: *mut RawDevice) -> RawResult;
+        fn qa_device_streams(
+            device: u32,
+            input: u32,
+            channels: *mut u32,
+            capacity: u32,
+            count: *mut u32,
+        ) -> RawResult;
+        fn qa_aggregate_create(
+            uid: *const c_char,
+            devices: *const u32,
+            count: u32,
+            result: *mut u32,
+        ) -> RawResult;
+        fn qa_aggregate_members(
+            aggregate: u32,
+            ids: *mut u32,
+            capacity: u32,
+            count: *mut u32,
+        ) -> RawResult;
+        fn qa_aggregate_destroy(aggregate: u32) -> RawResult;
         fn qa_audio_workgroup(audio: *mut c_void, result: *mut *mut c_void) -> RawResult;
         fn qa_workgroup_retain(group: *mut c_void);
         fn qa_workgroup_release(group: *mut c_void);
@@ -338,63 +375,232 @@ pub(crate) mod macos {
         }
     }
 
+    /// Reads a native `u32` list. `read(list, capacity, count)` reports the full length
+    /// in `count` and writes at most `capacity` items, so a list that grew is read again.
+    fn read_list(read: impl Fn(*mut u32, u32, *mut u32) -> RawResult) -> Result<Vec<u32>, Error> {
+        let mut list = Vec::new();
+        let mut capacity = 0;
+        loop {
+            let mut count = 0;
+            read(list.as_mut_ptr(), capacity, &raw mut count).check()?;
+            list.resize(count as usize, 0);
+            if count <= capacity {
+                return Ok(list);
+            }
+            capacity = count;
+        }
+    }
+
+    fn describe(device: u32) -> Result<DeviceInfo, Error> {
+        let mut raw = RawDevice {
+            device_id: 0,
+            input_channels: 0,
+            output_channels: 0,
+            default_input: 0,
+            default_output: 0,
+            minimum_frames: 0,
+            maximum_frames: 0,
+            rate_count: 0,
+            rates: [RawRate::default(); 128],
+            name: [0; 256],
+            uid: [0; 256],
+        };
+        // SAFETY: RawDevice has the same repr(C) layout as QaDevice. C initializes
+        // the complete object and terminates its fixed-size name and UID arrays.
+        unsafe { qa_audio_device_info(device, &raw mut raw) }.check()?;
+        // SAFETY: The fixed name array is live and C guarantees a trailing NUL.
+        let name = unsafe { CStr::from_ptr(raw.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: The fixed UID array is live and C guarantees a trailing NUL.
+        let uid = unsafe { CStr::from_ptr(raw.uid.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let rate_count = (raw.rate_count as usize).min(raw.rates.len());
+        Ok(DeviceInfo {
+            id: DeviceId::CoreAudio(raw.device_id),
+            uid,
+            name,
+            input_channels: raw.input_channels,
+            output_channels: raw.output_channels,
+            sample_rates: raw.rates[..rate_count]
+                .iter()
+                .map(|range| SampleRateRange {
+                    minimum: range.minimum,
+                    maximum: range.maximum,
+                })
+                .collect(),
+            buffer_sizes: (raw.maximum_frames != 0).then_some(BufferSizeRange {
+                minimum: raw.minimum_frames,
+                maximum: raw.maximum_frames,
+            }),
+            is_default_input: raw.default_input != 0,
+            is_default_output: raw.default_output != 0,
+        })
+    }
+
     /// Enumerates `CoreAudio` devices without opening an audio unit.
+    /// Aggregates that this crate made are not listed; the user's own aggregates are.
     ///
     /// # Errors
     /// Returns a native error if device or channel queries fail.
     pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
-        let mut count = 0;
-        // SAFETY: C writes one u32 to a live, exclusive local variable.
-        unsafe { qa_audio_device_count(&raw mut count) }.check()?;
-        let mut devices = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let mut raw = RawDevice {
-                device_id: 0,
-                input_channels: 0,
-                output_channels: 0,
-                default_input: 0,
-                default_output: 0,
-                minimum_frames: 0,
-                maximum_frames: 0,
-                rate_count: 0,
-                rates: [RawRate::default(); 128],
-                name: [0; 256],
-                uid: [0; 256],
-            };
-            // SAFETY: RawDevice has the same repr(C) layout as QaDevice. C initializes
-            // the complete object and terminates its fixed-size name and UID arrays.
-            unsafe { qa_audio_device_at(index, &raw mut raw) }.check()?;
-            // SAFETY: The fixed name array is live and C guarantees a trailing NUL.
-            let name = unsafe { CStr::from_ptr(raw.name.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            // SAFETY: The fixed UID array is live and C guarantees a trailing NUL.
-            let uid = unsafe { CStr::from_ptr(raw.uid.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            let rate_count = (raw.rate_count as usize).min(raw.rates.len());
-            devices.push(DeviceInfo {
-                id: DeviceId::CoreAudio(raw.device_id),
-                uid,
-                name,
-                input_channels: raw.input_channels,
-                output_channels: raw.output_channels,
-                sample_rates: raw.rates[..rate_count]
-                    .iter()
-                    .map(|range| SampleRateRange {
-                        minimum: range.minimum,
-                        maximum: range.maximum,
-                    })
-                    .collect(),
-                buffer_sizes: (raw.maximum_frames != 0).then_some(BufferSizeRange {
-                    minimum: raw.minimum_frames,
-                    maximum: raw.maximum_frames,
-                }),
-                is_default_input: raw.default_input != 0,
-                is_default_output: raw.default_output != 0,
-            });
+        // SAFETY: C writes at most `capacity` IDs to the live list and one count.
+        let ids =
+            read_list(|ids, capacity, count| unsafe { qa_audio_devices(ids, capacity, count) })?;
+        ids.into_iter()
+            .map(describe)
+            .filter(|info| {
+                !info
+                    .as_ref()
+                    .is_ok_and(|info| info.uid.starts_with(AGGREGATE_UID_PREFIX))
+            })
+            .collect()
+    }
+
+    /// The UID prefix of every aggregate that this crate makes.
+    const AGGREGATE_UID_PREFIX: &str = "uk.co.quanta-systems.audio-io.aggregate.";
+    /// How long `Aggregate::create` waits for Core Audio to build the device.
+    const AGGREGATE_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// A unique UID for a new aggregate, with a trailing NUL for C.
+    fn aggregate_uid() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!("{AGGREGATE_UID_PREFIX}{}.{serial}\0", std::process::id())
+    }
+
+    /// Whether `streams` (the aggregate's channels per stream, in order) splits into
+    /// one run per member, in member order, with that member's channel count.
+    fn streams_follow_members(streams: &[u32], members: impl IntoIterator<Item = u32>) -> bool {
+        let mut streams = streams.iter().copied();
+        members.into_iter().all(|channels| {
+            let mut sum = 0;
+            while sum < channels {
+                match streams.next() {
+                    Some(stream) => sum += stream,
+                    None => return false,
+                }
+            }
+            sum == channels
+        }) && streams.all(|stream| stream == 0)
+    }
+
+    /// A private aggregate device. Dropping it asks Core Audio to remove the device.
+    pub(crate) struct Aggregate {
+        info: DeviceInfo,
+        members: Vec<AggregateMember>,
+    }
+
+    impl Aggregate {
+        /// Makes the aggregate and waits until its channel layout matches its members.
+        ///
+        /// # Errors
+        /// Returns `WrongBackend` for a JACK identifier, `DeviceUnavailable` for a device
+        /// that is gone, or a native error. A timeout is a native `QA_TIMEOUT` error.
+        pub(crate) fn create(clock: DeviceId, others: &[DeviceId]) -> Result<Self, Error> {
+            let devices = std::iter::once(clock)
+                .chain(others.iter().copied())
+                .map(|device| match device {
+                    DeviceId::CoreAudio(device) => Ok(device),
+                    DeviceId::Jack => Err(Error::WrongBackend),
+                })
+                .collect::<Result<Vec<u32>, Error>>()?;
+            let count = u32::try_from(devices.len()).map_err(|_| Error::DeviceUnavailable)?;
+            let uid = aggregate_uid();
+            let mut id = 0;
+            // SAFETY: uid ends with its only NUL. devices holds `count` IDs. C reads both
+            // only during the call and writes one u32 to a live local.
+            unsafe {
+                qa_aggregate_create(uid.as_ptr().cast(), devices.as_ptr(), count, &raw mut id)
+            }
+            .check()?;
+            let ready = Self::wait_until_ready(id, devices.len())
+                .and_then(|members| describe(id).map(|info| Self { info, members }));
+            if ready.is_err() {
+                // SAFETY: id names the aggregate that this call made. It is destroyed once.
+                let _ = unsafe { qa_aggregate_destroy(id) };
+            }
+            ready
         }
-        Ok(devices)
+
+        /// Polls the members and stream layout until both directions agree.
+        /// After the timeout, a consistent layout with fewer members is accepted:
+        /// Core Audio did not take the missing devices.
+        fn wait_until_ready(id: u32, expected: usize) -> Result<Vec<AggregateMember>, Error> {
+            let deadline = Instant::now() + AGGREGATE_READY_TIMEOUT;
+            loop {
+                let attempt = Self::read_members(id);
+                let late = Instant::now() >= deadline;
+                match attempt {
+                    Ok(Some(members)) if members.len() == expected || late => return Ok(members),
+                    Err(error) if late => return Err(error),
+                    _ if late => {
+                        return Err(Error::Native {
+                            operation: Operation::Aggregate,
+                            status: QA_TIMEOUT,
+                        });
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+
+        /// Reads the active members, or `None` while the stream layout does not match them.
+        fn read_members(id: u32) -> Result<Option<Vec<AggregateMember>>, Error> {
+            // SAFETY: C writes at most `capacity` IDs to the live list and one count.
+            let ids = read_list(|ids, capacity, count| unsafe {
+                qa_aggregate_members(id, ids, capacity, count)
+            })?;
+            let members = ids
+                .into_iter()
+                .map(|member| {
+                    describe(member).map(|info| AggregateMember {
+                        uid: info.uid,
+                        input_channels: info.input_channels,
+                        output_channels: info.output_channels,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let mut has_streams = false;
+            for input in [1, 0] {
+                // SAFETY: C writes at most `capacity` counts to the live list and one count.
+                let streams = read_list(|channels, capacity, count| unsafe {
+                    qa_device_streams(id, input, channels, capacity, count)
+                })?;
+                has_streams |= streams.iter().any(|&channels| channels != 0);
+                let channels = members.iter().map(|member| {
+                    if input == 1 {
+                        member.input_channels
+                    } else {
+                        member.output_channels
+                    }
+                });
+                if !streams_follow_members(&streams, channels) {
+                    return Ok(None);
+                }
+            }
+            Ok((has_streams && !members.is_empty()).then_some(members))
+        }
+
+        pub(crate) fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        pub(crate) fn members(&self) -> &[AggregateMember] {
+            &self.members
+        }
+    }
+
+    impl Drop for Aggregate {
+        fn drop(&mut self) {
+            let DeviceId::CoreAudio(id) = self.info.id else {
+                return;
+            };
+            // SAFETY: This value owns the aggregate and destroys it once. The device is
+            // private, so the OS also removes it at process exit if this call fails.
+            let _ = unsafe { qa_aggregate_destroy(id) };
+        }
     }
 
     /// A single-device AUHAL stream. Control and drop it off the real-time thread.
