@@ -1,4 +1,4 @@
-//! A private aggregate of two devices that the caller names. Outputs carry only zeros.
+//! A private aggregate of one or two devices that the caller names. Outputs carry only zeros.
 #![cfg(target_os = "macos")]
 
 use quanta_audio_io::{
@@ -36,85 +36,21 @@ fn core_audio_id(device: &DeviceInfo) -> u32 {
     id
 }
 
-#[test]
-#[ignore = "opens the two devices named by QA_AGGREGATE_CLOCK_UID and QA_AGGREGATE_OTHER_UID"]
-fn aggregate_of_two_devices() {
-    let (Ok(clock_uid), Ok(other_uid)) = (std::env::var(CLOCK), std::env::var(OTHER)) else {
-        eprintln!("skipped: set {CLOCK} and {OTHER} to two device UIDs to run this test");
-        return;
-    };
-    let devices = enumerate_devices().expect("enumerate devices");
-    let find = |uid: &str| {
-        devices
-            .iter()
-            .find(|device| device.uid == uid)
-            .unwrap_or_else(|| panic!("no device has UID {uid}"))
-            .clone()
-    };
-    let (clock, other) = (find(&clock_uid), find(&other_uid));
-    for device in [&clock, &other] {
-        assert!(
-            !device.is_default_input && !device.is_default_output,
-            "{} is a default device; use devices that nothing else plays through",
-            device.name
-        );
-    }
-    let rates_before =
-        [&clock, &other].map(|device| coreaudio::nominal_rate(core_audio_id(device)));
-    let rate = rates_before[0].expect("clock rate");
-    assert_eq!(
-        rates_before[1],
-        Some(rate),
-        "the devices run at different rates; this test does not change them"
-    );
-
-    let started = Instant::now();
-    let aggregate = Aggregate::create(clock.id, &[other.id]).expect("create the aggregate");
-    eprintln!("Aggregate::create took {:?}", started.elapsed());
-    let info = aggregate.info().clone();
-    let id = core_audio_id(&info);
-    eprintln!("aggregate {info:?}");
-    eprintln!("members {:?}", aggregate.members());
-
-    let member = |device: &DeviceInfo| AggregateMember {
-        uid: device.uid.clone(),
-        input_channels: device.input_channels,
-        output_channels: device.output_channels,
-    };
-    assert_eq!(aggregate.members(), [member(&clock), member(&other)]);
-    assert_eq!(
-        info.input_channels,
-        clock.input_channels + other.input_channels
-    );
-    assert_eq!(
-        info.output_channels,
-        clock.output_channels + other.output_channels
-    );
-    assert!(
-        coreaudio::device_ids().contains(&id),
-        "the aggregate exists"
-    );
-    assert!(
-        !enumerate_devices()
-            .expect("enumerate devices")
-            .iter()
-            .any(|device| device.id == info.id || device.uid == info.uid),
-        "enumerate_devices hides the aggregate"
-    );
-    assert_eq!(coreaudio::nominal_rate(id), Some(rate));
-
-    // Use the aggregate's current buffer size, so the stream requests no change.
-    let frames = coreaudio::buffer_frames(id).expect("aggregate buffer size");
+/// Opens all channels of `device` at its current buffer size, runs for `RUN`
+/// writing zeros, and checks the callback count and state.
+fn run_silent_stream(device: &DeviceInfo, rate: f64) {
+    // The current buffer size means the stream requests no change.
+    let frames = coreaudio::buffer_frames(core_audio_id(device)).expect("buffer size");
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let config = StreamConfig {
-        device: Some(info.id),
+        device: Some(device.id),
         sample_rate: rate as u32,
         frames_per_buffer: frames,
-        input_channels: u16::try_from(info.input_channels).expect("input channels"),
-        output_channels: u16::try_from(info.output_channels).expect("output channels"),
+        input_channels: u16::try_from(device.input_channels).expect("input channels"),
+        output_channels: u16::try_from(device.output_channels).expect("output channels"),
         auto_connect: false,
     };
-    let mut stream = Stream::open(config, Silence).expect("open a stream on the aggregate");
+    let mut stream = Stream::open(config, Silence).expect("open a stream");
     let counters = stream.counters();
     eprintln!("stream {:?}", stream.info());
     stream.start().expect("start");
@@ -131,6 +67,92 @@ fn aggregate_of_two_devices() {
         callbacks > expected * 0.75 && callbacks < expected * 1.25,
         "{callbacks} callbacks, expected about {expected}"
     );
+}
+
+#[test]
+#[ignore = "opens the devices named by QA_AGGREGATE_CLOCK_UID and QA_AGGREGATE_OTHER_UID"]
+fn aggregate_of_named_devices() {
+    let Ok(clock_uid) = std::env::var(CLOCK) else {
+        eprintln!("skipped: set {CLOCK} (and optionally {OTHER}) to device UIDs to run this test");
+        return;
+    };
+    // Without a second UID, the aggregate has the clock alone.
+    let other_uid = std::env::var(OTHER).ok();
+    let devices = enumerate_devices().expect("enumerate devices");
+    let find = |uid: &str| {
+        devices
+            .iter()
+            .find(|device| device.uid == uid)
+            .unwrap_or_else(|| panic!("no device has UID {uid}"))
+            .clone()
+    };
+    let clock = find(&clock_uid);
+    let others: Vec<DeviceInfo> = other_uid.iter().map(|uid| find(uid)).collect();
+    let members: Vec<&DeviceInfo> = std::iter::once(&clock).chain(&others).collect();
+    for device in &members {
+        assert!(
+            !device.is_default_input && !device.is_default_output,
+            "{} is a default device; use devices that nothing else plays through",
+            device.name
+        );
+    }
+    let read_rates = || {
+        members
+            .iter()
+            .map(|device| coreaudio::nominal_rate(core_audio_id(device)))
+            .collect::<Vec<_>>()
+    };
+    let rates_before = read_rates();
+    let rate = rates_before[0].expect("clock rate");
+    assert!(
+        rates_before.iter().all(|&other| other == Some(rate)),
+        "the devices run at different rates ({rates_before:?}); this test does not change them"
+    );
+
+    let other_ids: Vec<_> = others.iter().map(|device| device.id).collect();
+    let started = Instant::now();
+    let aggregate = Aggregate::create(clock.id, &other_ids).expect("create the aggregate");
+    eprintln!("Aggregate::create took {:?}", started.elapsed());
+    let info = aggregate.info().clone();
+    let id = core_audio_id(&info);
+    eprintln!("aggregate {info:?}");
+    eprintln!("members {:?}", aggregate.members());
+
+    let member = |device: &DeviceInfo| AggregateMember {
+        uid: device.uid.clone(),
+        input_channels: device.input_channels,
+        output_channels: device.output_channels,
+    };
+    let expected: Vec<_> = members.iter().map(|device| member(device)).collect();
+    assert_eq!(aggregate.members(), expected);
+    assert_eq!(
+        info.input_channels,
+        members
+            .iter()
+            .map(|device| device.input_channels)
+            .sum::<u32>()
+    );
+    assert_eq!(
+        info.output_channels,
+        members
+            .iter()
+            .map(|device| device.output_channels)
+            .sum::<u32>()
+    );
+    assert!(
+        coreaudio::device_ids().contains(&id),
+        "the aggregate exists"
+    );
+    assert!(
+        !enumerate_devices()
+            .expect("enumerate devices")
+            .iter()
+            .any(|device| device.id == info.id || device.uid == info.uid),
+        "enumerate_devices hides the aggregate"
+    );
+    assert_eq!(coreaudio::nominal_rate(id), Some(rate));
+
+    run_silent_stream(&info, rate);
 
     drop(aggregate);
     // Core Audio removes the device after AudioHardwareDestroyAggregateDevice returns.
@@ -144,8 +166,7 @@ fn aggregate_of_two_devices() {
     }
     eprintln!("aggregate gone after {:?}", removed.elapsed());
 
-    let rates_after = [&clock, &other].map(|device| coreaudio::nominal_rate(core_audio_id(device)));
-    assert_eq!(rates_after, rates_before, "device rates changed");
+    assert_eq!(read_rates(), rates_before, "device rates changed");
 }
 
 #[test]
