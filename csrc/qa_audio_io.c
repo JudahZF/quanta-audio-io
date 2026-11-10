@@ -21,7 +21,7 @@
 #define QA_COMPONENT ((int32_t)-70001)
 #define QA_TIMEOUT ((int32_t)-70002)
 #define QA_MEMORY ((int32_t)-70003)
-#define QA_MAX_CHANNELS 64u
+#define QA_MAX_CHANNELS 128u
 #define QA_MAX_FRAMES 8192u
 #define QA_RATE_RANGES 128u
 #define QA_POLL_LIMIT 1000u

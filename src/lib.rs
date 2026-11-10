@@ -27,7 +27,7 @@ mod buffers;
 compile_error!("quanta-audio-io supports Linux and macOS only");
 
 /// The largest number of channels in each direction.
-pub const MAX_CHANNELS: u16 = 64;
+pub const MAX_CHANNELS: u16 = 128;
 /// The largest callback size supported without buffer allocation.
 pub const MAX_BUFFER_FRAMES: u32 = 8192;
 
@@ -165,6 +165,8 @@ pub enum Operation {
     Connect,
     /// Obtain or join an audio workgroup.
     Workgroup,
+    /// Create or remove an aggregate device.
+    Aggregate,
 }
 
 /// A typed device or stream failure.
@@ -527,6 +529,71 @@ pub struct WorkgroupMembership<'a> {
     _inner: ffi::macos::Membership<'a>,
     #[cfg(target_os = "linux")]
     thread_bound: std::marker::PhantomData<(&'a Workgroup, std::rc::Rc<()>)>,
+}
+
+/// One member device of an [`Aggregate`]. Members are in channel order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AggregateMember {
+    /// The member's stable device UID.
+    pub uid: String,
+    /// The capture channels that the member adds to the aggregate.
+    pub input_channels: u32,
+    /// The playback channels that the member adds to the aggregate.
+    pub output_channels: u32,
+}
+
+/// A private aggregate device: several devices that a stream opens as one (macOS only).
+///
+/// The first device is the clock. `CoreAudio` corrects the drift of the other devices
+/// against it. The channels of the aggregate are the channels of each member in turn.
+/// Only this process sees the device, and `enumerate_devices` does not list it.
+/// Dropping the value removes the device: drop every stream on it first.
+pub struct Aggregate {
+    #[cfg(target_os = "macos")]
+    inner: ffi::macos::Aggregate,
+    #[cfg(target_os = "linux")]
+    never: std::convert::Infallible,
+}
+
+impl Aggregate {
+    /// Makes one device from `clock` and `others`, in that channel order.
+    /// This is a control-thread operation: it waits until the device is ready.
+    ///
+    /// # Errors
+    /// Returns `WrongBackend` on Linux or for a JACK identifier, `DeviceUnavailable` for a
+    /// device that is gone, or a native error.
+    pub fn create(clock: DeviceId, others: &[DeviceId]) -> Result<Self, Error> {
+        #[cfg(target_os = "macos")]
+        {
+            ffi::macos::Aggregate::create(clock, others).map(|inner| Self { inner })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (clock, others);
+            Err(Error::WrongBackend)
+        }
+    }
+
+    /// The aggregate as a device: pass `info().id` in a `StreamConfig`.
+    pub fn info(&self) -> &DeviceInfo {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.info()
+        }
+        #[cfg(target_os = "linux")]
+        match self.never {}
+    }
+
+    /// The members that the aggregate has, in channel order, with the channels that each
+    /// one adds. A member that `CoreAudio` did not take is not in the list.
+    pub fn members(&self) -> &[AggregateMember] {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.members()
+        }
+        #[cfg(target_os = "linux")]
+        match self.never {}
+    }
 }
 
 /// Lists devices without starting callbacks. This is a control-thread operation.
