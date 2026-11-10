@@ -19,9 +19,12 @@ It does not contain a mixer, plug-in host, network transport, or async runtime.
   configurations are also supported in the code.
 
 **macOS status:** the C shim builds and runs on an Apple Silicon Mac. The
-aggregate test passed there on an aggregate of one virtual device (BlackHole
-64ch). The channel order of an aggregate of two or more devices is checked at
-run time but has not been seen on a Mac yet. Hardware devices, workgroup
+aggregate test passed there on two virtual devices: BlackHole 64ch alone, and
+BlackHole 64ch (clock, 64 in / 64 out) with OpenSoundcard GigaACE (64 in). The
+second run had 128 inputs and 64 outputs, and `members()` came back in the
+requested order. Both devices have 64 inputs, so channel counts cannot show the
+input order in that run. A run with members of different sizes is still needed
+to see the order. Hardware devices, workgroup
 membership, device removal, and long-run callback retirement still need Mac
 validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
 skips the C shim with a build warning. It is not a cross-linked executable or proof
