@@ -14,13 +14,14 @@ It does not contain a mixer, plug-in host, network transport, or async runtime.
   On a PipeWire desktop, run the app under `pw-jack` to use PipeWire's JACK library.
 - **macOS:** a direct AUHAL C shim, adapted from Superposition's
   `crates/sp-audio-io-macos/src/audio_io.c`. A stream uses one device for both
-  directions; it does not build aggregate devices. Capture uses `AudioUnitRender`.
-  Input-only and output-only configurations are also supported in the code.
+  directions. To use several devices in one stream, make an `Aggregate` (see
+  below). Capture uses `AudioUnitRender`. Input-only and output-only
+  configurations are also supported in the code.
 
-**macOS status:** Rust is type-checked on Linux for `aarch64-apple-darwin`.
-The C shim has not been compiled or run on a Mac. Hardware operation, workgroup
-membership, device changes, and long-run callback retirement still need Mac
-validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
+**macOS status:** the C shim builds on an Apple Silicon Mac, and the tests that
+need no device pass there. The aggregate test has not yet run on real devices.
+Hardware devices, aggregates, workgroup membership, device removal, and long-run
+callback retirement still need Mac validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
 skips the C shim with a build warning. It is not a cross-linked executable or proof
 that the C shim works.
 
@@ -77,7 +78,7 @@ discovery capabilities are empty or `None`.
 `StreamConfig` selects a device or the default, rate, requested buffer size,
 channel counts, and JACK auto-connect. The default is 48 kHz, 128 requested frames,
 no capture, two playback channels, and auto-connect enabled. Each direction can
-have up to 64 channels. Supported blocks have 1–8192 frames.
+have up to 128 channels. Supported blocks have 1–8192 frames.
 
 JACK owns its rate and buffer size. Opening at a different rate returns
 `Error::SampleRateMismatch`; change the server rate first. The requested buffer
@@ -107,6 +108,32 @@ the default output device, which must also have the requested capture channels;
 select an explicit duplex device when the system defaults are separate devices.
 The AUHAL path requires the requested fixed geometry and silences callbacks if
 that geometry changes. It latches device/format failures in telemetry.
+
+## Aggregate devices (macOS)
+
+`Aggregate::create(clock, others)` makes one private Core Audio device from
+several devices. Open a stream on `aggregate.info().id`. Only this process sees
+the device, and the OS removes it when the process ends. `enumerate_devices()`
+does not list aggregates that this crate made. It still lists the user's own
+aggregate devices.
+
+- `clock` is the main sub-device. Core Audio corrects the drift of every other
+  device against it.
+- The channels are the clock's channels, then each other device's channels, in
+  the order given. `members()` reports this order and each member's channel
+  counts per direction. `create` reads them from the aggregate's real stream
+  layout. A device that Core Audio did not take is not in `members()`.
+- Core Audio builds the device asynchronously. `create` waits up to 2 s for the
+  stream layout to match the members, and returns a native `Aggregate` error
+  (status -70002) if it does not.
+- Errors: `WrongBackend` for a JACK identifier (and on Linux), `DeviceUnavailable`
+  for a device object that is gone, and `Native { operation: Aggregate, .. }`
+  for a Core Audio failure. An empty `others` list makes an aggregate of one device.
+- All devices must already run at the same nominal rate. A stream on the
+  aggregate that requests another rate changes the rate of every member.
+- Drop every stream on the aggregate before the aggregate. Dropping the
+  aggregate asks Core Audio to remove the device; this finishes after `drop`
+  returns.
 
 `Stream::info()` reports directional latency in sample frames. This excludes
 application DSP latency. JACK reports port latency; CoreAudio reports device,
@@ -161,6 +188,22 @@ nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo tes
 nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo clippy -p quanta-audio-io --all-targets
 nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io-mac cargo check --target aarch64-apple-darwin --all-targets
 ```
+
+## Private aggregate test (macOS)
+
+The ignored aggregate test opens two devices that you name by UID. Use devices
+that are not default devices and that run at the same rate. The test writes only
+zeros, uses the aggregate's current buffer size, and never sets a device rate.
+Without the variables it prints a note and passes.
+
+```sh
+QA_AGGREGATE_CLOCK_UID=BlackHole64ch_UID QA_AGGREGATE_OTHER_UID=NMAudioDevice_UID \
+  nix develop -c cargo test --test aggregate -- --ignored --nocapture
+```
+
+It checks the member order and channel counts, that `enumerate_devices()` hides
+the aggregate, about 2 s of callbacks on all channels without a stream failure,
+and that the device object is gone after drop.
 
 ## Private JACK tests
 

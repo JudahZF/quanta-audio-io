@@ -557,11 +557,14 @@ pub struct Aggregate {
 
 impl Aggregate {
     /// Makes one device from `clock` and `others`, in that channel order.
-    /// This is a control-thread operation: it waits until the device is ready.
+    /// This is a control-thread operation: it waits up to 2 s until the device is ready.
+    /// The devices should run at one nominal rate already: a stream that requests
+    /// another rate on the aggregate changes the rate of every member.
     ///
     /// # Errors
     /// Returns `WrongBackend` on Linux or for a JACK identifier, `DeviceUnavailable` for a
-    /// device that is gone, or a native error.
+    /// device that is gone, or a native `Aggregate` error, also when the device is not
+    /// ready in time.
     pub fn create(clock: DeviceId, others: &[DeviceId]) -> Result<Self, Error> {
         #[cfg(target_os = "macos")]
         {
@@ -597,6 +600,7 @@ impl Aggregate {
 }
 
 /// Lists devices without starting callbacks. This is a control-thread operation.
+/// On macOS, aggregates made by [`Aggregate::create`] are not listed.
 ///
 /// # Errors
 /// Returns a backend discovery error. JACK never starts a server automatically.
