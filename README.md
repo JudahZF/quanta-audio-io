@@ -18,10 +18,12 @@ It does not contain a mixer, plug-in host, network transport, or async runtime.
   below). Capture uses `AudioUnitRender`. Input-only and output-only
   configurations are also supported in the code.
 
-**macOS status:** the C shim builds on an Apple Silicon Mac, and the tests that
-need no device pass there. The aggregate test has not yet run on real devices.
-Hardware devices, aggregates, workgroup membership, device removal, and long-run
-callback retirement still need Mac validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
+**macOS status:** the C shim builds and runs on an Apple Silicon Mac. The
+aggregate test passed there on an aggregate of one virtual device (BlackHole
+64ch). The channel order of an aggregate of two or more devices is checked at
+run time but has not been seen on a Mac yet. Hardware devices, workgroup
+membership, device removal, and long-run callback retirement still need Mac
+validation. The platform floor is macOS 14.4 on Apple Silicon. A Linux cross-check
 skips the C shim with a build warning. It is not a cross-linked executable or proof
 that the C shim works.
 
@@ -133,7 +135,8 @@ aggregate devices.
   aggregate that requests another rate changes the rate of every member.
 - Drop every stream on the aggregate before the aggregate. Dropping the
   aggregate asks Core Audio to remove the device; this finishes after `drop`
-  returns.
+  returns. If a stream is still running, its callbacks stop at once, but in one
+  test its state changed to `Failed(DeviceLost)` only about 0.5 s later.
 
 `Stream::info()` reports directional latency in sample frames. This excludes
 application DSP latency. JACK reports port latency; CoreAudio reports device,
@@ -191,10 +194,12 @@ nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io-mac cargo
 
 ## Private aggregate test (macOS)
 
-The ignored aggregate test opens two devices that you name by UID. Use devices
-that are not default devices and that run at the same rate. The test writes only
-zeros, uses the aggregate's current buffer size, and never sets a device rate.
-Without the variables it prints a note and passes.
+The ignored aggregate test opens the devices that you name by UID: a clock and,
+optionally, one other device. Use devices that are not default devices and that
+run at the same rate. The test writes only zeros, uses the aggregate's current
+buffer size, and never sets a device rate. Without `QA_AGGREGATE_CLOCK_UID` it
+prints a note and passes. Without `QA_AGGREGATE_OTHER_UID` the aggregate has the
+clock alone.
 
 ```sh
 QA_AGGREGATE_CLOCK_UID=BlackHole64ch_UID QA_AGGREGATE_OTHER_UID=NMAudioDevice_UID \
