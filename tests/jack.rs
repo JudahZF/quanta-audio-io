@@ -199,7 +199,7 @@ fn wait_until(condition: impl Fn() -> bool) {
     while !condition() {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for JACK callback state"
+            "timed out waiting for JACK state"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -340,16 +340,14 @@ fn client_checks() {
     .unwrap();
     let auto_counters = auto_stream.counters();
     auto_stream.start().unwrap();
-    let capture = control
-        .port_by_name(&auto_stream.port_names().inputs[0])
-        .unwrap()
-        .get_connections();
-    let playback = control
-        .port_by_name(&auto_stream.port_names().outputs[0])
-        .unwrap()
-        .get_connections();
-    assert_eq!(capture, vec!["system:capture_1"]);
-    assert_eq!(playback, vec!["system:playback_1"]);
+    // jack2 publishes connection and latency changes to other clients a cycle
+    // later, so wait for them instead of reading once.
+    let connections = |port: &str| control.port_by_name(port).unwrap().get_connections();
+    let ports = auto_stream.port_names();
+    wait_until(|| {
+        connections(&ports.inputs[0]) == ["system:capture_1"]
+            && connections(&ports.outputs[0]) == ["system:playback_1"]
+    });
     let capture_latency = control
         .port_by_name("system:capture_1")
         .unwrap()
@@ -360,14 +358,11 @@ fn client_checks() {
         .unwrap()
         .get_latency_range(jack::LatencyType::Playback)
         .1;
-    assert_eq!(
-        auto_stream.info().input_latency.maximum_frames,
-        capture_latency
-    );
-    assert_eq!(
-        auto_stream.info().output_latency.maximum_frames,
-        playback_latency
-    );
+    wait_until(|| {
+        let info = auto_stream.info();
+        info.input_latency.maximum_frames == capture_latency
+            && info.output_latency.maximum_frames == playback_latency
+    });
     control.set_buffer_size(128).unwrap();
     wait_until(|| auto_stream.info().frames_per_buffer == 128);
     assert_eq!(auto_counters.snapshot().state, StreamState::Running);
