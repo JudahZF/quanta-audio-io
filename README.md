@@ -195,6 +195,12 @@ nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo cli
 nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io-mac cargo check --target aarch64-apple-darwin --all-targets
 ```
 
+CI (`.github/workflows/ci.yml`) runs these checks with warnings as errors, and the
+private JACK tests, on every push to `main` and every pull request. A second CI job
+builds and tests on an Apple Silicon macOS runner, so the C shim compiles and links
+against Apple's SDK. It does not run the ignored aggregate test, which needs named
+audio devices.
+
 ## Private aggregate test (macOS)
 
 The ignored aggregate test opens the devices that you name by UID: a clock and,

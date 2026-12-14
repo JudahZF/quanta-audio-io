@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    # The Build and Private JACK tests commands from README.md, with warnings as errors.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Build the dev shell
+        run: nix develop -c true
+      - name: Format
+        run: nix develop -c cargo fmt --check
+      - name: Clippy (Linux)
+        run: nix develop -c cargo clippy --all-targets -- -D warnings
+      - name: Clippy (macOS backend, type-check only)
+        run: nix develop -c cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
+      - name: Tests, with the private dummy JACK server
+        run: nix develop -c cargo test -- --include-ignored
+
+  macos:
+    # Compiles and links the AUHAL C shim with Apple's SDK, which Linux cannot do.
+    # The aggregate test needs named devices; without them it passes with a note.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Build the dev shell
+        run: nix develop -c true
+      - name: Clippy (native)
+        run: nix develop -c cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: nix develop -c cargo test
