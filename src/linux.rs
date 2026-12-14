@@ -140,10 +140,72 @@ impl jack::ProcessHandler for Handler {
     }
 }
 
+/// Sole owner of a stream's activated JACK client. Stream code reaches JACK only
+/// through [`ActiveClient::live`], so it cannot call a client that jack2 may have
+/// freed, and nothing outside this module can call `AsyncClient::deactivate`.
+mod native {
+    use std::sync::atomic::Ordering;
+
+    use jack::{AsyncClient, Client};
+
+    use super::{Handler, jack_error};
+    use crate::{Counters, Error, Operation, ffi::Notifications};
+
+    pub(super) struct ActiveClient {
+        // Never call AsyncClient::deactivate: jack 0.13.5 leaves notification
+        // callbacks registered with freed handler memory. `None` only inside drop.
+        active: Option<AsyncClient<Notifications, Handler>>,
+        counters: Counters,
+    }
+
+    impl ActiveClient {
+        /// Activates `client`. JACK runs silent adapter callbacks while the
+        /// public stream is stopped.
+        pub(super) fn activate(
+            client: Client,
+            notifications: Notifications,
+            handler: Handler,
+        ) -> Result<Self, Error> {
+            let counters = notifications.counters.clone();
+            let active = client
+                .activate_async(notifications, handler)
+                .map_err(|error| jack_error(Operation::Open, error))?;
+            Ok(Self {
+                active: Some(active),
+                counters,
+            })
+        }
+
+        /// The native client while its server runs. After a server shutdown, jack2
+        /// closes and frees every dead client when the process opens a new client,
+        /// so a dead stream must never call JACK again.
+        pub(super) fn live(&self) -> Option<&Client> {
+            if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.active.as_ref().map(AsyncClient::as_client)
+        }
+    }
+
+    impl Drop for ActiveClient {
+        fn drop(&mut self) {
+            let Some(active) = self.active.take() else {
+                return;
+            };
+            if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
+                // jack2 may already have freed this client (see `live`), and
+                // AsyncClient's drop would deactivate it. Leak the client and its
+                // callback context: the dead server never calls them again.
+                std::mem::forget(active);
+            }
+            // Otherwise AsyncClient's drop deactivates and closes the client
+            // before it frees the callback context.
+        }
+    }
+}
+
 pub(crate) struct Stream {
-    // Never call AsyncClient::deactivate: jack 0.13 leaves shutdown callbacks
-    // registered with freed handler memory. `None` only inside drop.
-    active: Option<jack::AsyncClient<Notifications, Handler>>,
+    client: native::ActiveClient,
     counters: Counters,
     stop: Arc<StopHandshake>,
     names: PortNames,
@@ -228,12 +290,8 @@ impl Stream {
             counters: counters.clone(),
             sample_rate,
         };
-        // JACK runs silent adapter callbacks while the public stream is stopped.
-        let active = client
-            .activate_async(notification, handler)
-            .map_err(|error| jack_error(Operation::Open, error))?;
         let stream = Self {
-            active: Some(active),
+            client: native::ActiveClient::activate(client, notification, handler)?,
             counters,
             stop,
             names,
@@ -281,21 +339,12 @@ impl Stream {
         Ok(())
     }
 
-    /// The native client while its server runs. After a server shutdown, jack2
-    /// closes and frees every dead client when the process opens a new client,
-    /// so a dead stream must never call JACK again.
-    fn live_client(&self) -> Option<&Client> {
-        if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.active.as_ref().map(jack::AsyncClient::as_client)
-    }
-
     pub(crate) fn connect(&self, source: &str, destination: &str) -> Result<(), Error> {
         if source.contains('\0') || destination.contains('\0') {
             return Err(Error::DeviceUnavailable);
         }
-        self.live_client()
+        self.client
+            .live()
             .ok_or(Error::StreamFailed(FailureReason::ServerShutdown))?
             .connect_ports_by_name(source, destination)
             .map_err(|error| jack_error(Operation::Connect, error))
@@ -305,7 +354,7 @@ impl Stream {
         let mut input_latency = Latency::default();
         let mut output_latency = Latency::default();
         // A dead server reports zero latency: its ports are gone.
-        if let Some(client) = self.live_client() {
+        if let Some(client) = self.client.live() {
             for (names, mode, latency) in [
                 (&self.names.inputs, LatencyType::Capture, &mut input_latency),
                 (
@@ -340,7 +389,7 @@ impl Stream {
         Ok(None)
     }
     pub(crate) fn real_time_priority(&self) -> Option<i32> {
-        self.live_client().and_then(crate::ffi::real_time_priority)
+        self.client.live().and_then(crate::ffi::real_time_priority)
     }
     pub(crate) fn port_names(&self) -> &PortNames {
         &self.names
@@ -349,17 +398,7 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        // Field drop then retires the client; see `native::ActiveClient`.
         self.counters.stopped();
-        let Some(active) = self.active.take() else {
-            return;
-        };
-        if self.counters.0.server_shutdown.load(Ordering::SeqCst) {
-            // jack2 may already have freed this client (see `live_client`), and
-            // AsyncClient's drop would deactivate it. Leak the client and its
-            // callback context: the dead server never calls them again.
-            std::mem::forget(active);
-        }
-        // Otherwise AsyncClient's drop deactivates and closes the client
-        // before it frees the callback context.
     }
 }
