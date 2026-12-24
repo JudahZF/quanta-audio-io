@@ -1,15 +1,10 @@
 /*
  * Adapted from Superposition crates/sp-audio-io-macos/src/audio_io.c.
  * Origin: Judah Fuller / Superposition, MIT OR Apache-2.0.
- * This extraction keeps single-device AUHAL, property acknowledgment, capture,
- * the non-waiting writer guard, telemetry, and explicit callback retirement.
- * It adds private aggregate devices of any number of devices.
- * It has no product renderer, rack dispatcher, or test fake.
  */
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <mach/mach_time.h>
 #include <os/workgroup.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -48,10 +43,10 @@ typedef struct {
 typedef struct {
     double sample_rate;
     uint32_t frames, input_latency, output_latency;
-    uint32_t has_input_latency, has_output_latency, device_id;
+    uint32_t device_id;
 } QaInfo;
 
-typedef void (*QaRender)(void *, const float *, float *, uint32_t, uint64_t, uint64_t);
+typedef void (*QaRender)(void *, const float *, float *, uint32_t, uint64_t);
 typedef void (*QaOverload)(void *, uint32_t);
 
 typedef struct QaAudio {
@@ -64,7 +59,6 @@ typedef struct QaAudio {
     QaRender render;
     QaOverload overload;
     uint64_t sample_time;
-    mach_timebase_info_data_t timebase;
     uint8_t created, initialized, attached, started;
     uint8_t rate_listener, frame_listener, overload_listener, alive_listener;
     _Atomic uint32_t active_callbacks, writer_active, enabled, invalidated;
@@ -223,11 +217,6 @@ static OSStatus qa_render_callback(void *reference, AudioUnitRenderActionFlags *
     if (!atomic_load_explicit(&audio->enabled, memory_order_acquire)) goto finish;
     uint32_t reason = atomic_load_explicit(&audio->invalidated, memory_order_acquire);
     if (reason != 0) goto finish;
-    if (frames == 0 || frames > QA_MAX_FRAMES) {
-        atomic_store_explicit(&audio->invalidated, 5, memory_order_release);
-        audio->overload(audio->telemetry_context, 5);
-        goto finish;
-    }
     if (frames != audio->frames) {
         atomic_store_explicit(&audio->invalidated, 4, memory_order_release);
         audio->overload(audio->telemetry_context, 4);
@@ -254,12 +243,7 @@ static OSStatus qa_render_callback(void *reference, AudioUnitRenderActionFlags *
             captured.mBuffers[0].mDataByteSize != frames * audio->inputs * (uint32_t)sizeof(float))
             goto overload;
     }
-    uint64_t ticks = timestamp != NULL && (timestamp->mFlags & kAudioTimeStampHostTimeValid)
-        ? timestamp->mHostTime : mach_absolute_time();
-    /* Quotient/remainder conversion avoids overflowing after a long host uptime. */
-    uint64_t nanos = (ticks / audio->timebase.denom) * audio->timebase.numer +
-        (ticks % audio->timebase.denom) * audio->timebase.numer / audio->timebase.denom;
-    audio->render(audio->context, audio->input_scratch, output, frames, sample_time, nanos);
+    audio->render(audio->context, audio->input_scratch, output, frames, sample_time);
     audio->sample_time += frames;
     goto finish;
 overload:
@@ -308,8 +292,8 @@ QaResult qa_audio_info(QaAudio *audio, QaInfo *info) {
     info->device_id = audio->device;
     OSStatus status = qa_format(audio->device, &info->sample_rate, &info->frames);
     if (status != noErr) return qa_result(status, QA_DISCOVER);
-    if (audio->inputs != 0) info->has_input_latency = qa_latency(audio->device, kAudioObjectPropertyScopeInput, &info->input_latency) == noErr;
-    if (audio->outputs != 0) info->has_output_latency = qa_latency(audio->device, kAudioObjectPropertyScopeOutput, &info->output_latency) == noErr;
+    if (audio->inputs != 0) (void)qa_latency(audio->device, kAudioObjectPropertyScopeInput, &info->input_latency);
+    if (audio->outputs != 0) (void)qa_latency(audio->device, kAudioObjectPropertyScopeOutput, &info->output_latency);
     return qa_result(noErr, 0);
 }
 
@@ -369,10 +353,6 @@ QaResult qa_audio_destroy(QaAudio *audio) {
         audio->unit = NULL;
     }
     /* Only this result returns callback ownership to Rust. No native pointer remains. */
-    audio->render = NULL;
-    audio->overload = NULL;
-    audio->context = NULL;
-    audio->telemetry_context = NULL;
     free(audio->input_scratch);
     free(audio);
     return (QaResult){ .status = 0, .operation = 0, .retired = 1 };
@@ -408,8 +388,6 @@ QaResult qa_audio_open(QaAudio **result, uint32_t device, uint32_t sample_rate,
     audio->telemetry_context = telemetry_context;
     audio->render = render;
     audio->overload = overload;
-    if (mach_timebase_info(&audio->timebase) != KERN_SUCCESS || audio->timebase.denom == 0)
-        return qa_failed_open(audio, QA_FORMAT, QA_CREATE);
     if (device == kAudioObjectUnknown) {
         OSStatus status = qa_read(kAudioObjectSystemObject,
             outputs ? kAudioHardwarePropertyDefaultOutputDevice : kAudioHardwarePropertyDefaultInputDevice,

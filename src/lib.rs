@@ -43,18 +43,14 @@ pub enum DeviceId {
 /// A known range of sample rates, in hertz.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleRateRange {
-    /// The lowest supported rate.
     pub minimum: f64,
-    /// The highest supported rate.
     pub maximum: f64,
 }
 
 /// A known range of buffer sizes, in frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BufferSizeRange {
-    /// The smallest supported buffer.
     pub minimum: u32,
-    /// The largest supported buffer.
     pub maximum: u32,
 }
 
@@ -63,21 +59,17 @@ pub struct BufferSizeRange {
 pub struct DeviceInfo {
     /// The identifier used in a stream configuration.
     pub id: DeviceId,
-    /// The stable device UID, or JACK server name. Persist this instead of `id`.
+    /// The stable device UID, or the JACK server name (`JACK_DEFAULT_SERVER`, or
+    /// `default`). Persist this instead of `id`, and find the `id` again at show load.
     pub uid: String,
-    /// The device's display name.
     pub name: String,
-    /// The available capture channels.
     pub input_channels: u32,
-    /// The available playback channels.
     pub output_channels: u32,
     /// Known supported rates. An empty vector means unknown.
     pub sample_rates: Vec<SampleRateRange>,
     /// Known supported buffer sizes. `None` means unknown.
     pub buffer_sizes: Option<BufferSizeRange>,
-    /// Whether this is the default capture device.
     pub is_default_input: bool,
-    /// Whether this is the default playback device.
     pub is_default_output: bool,
 }
 
@@ -90,9 +82,7 @@ pub struct StreamConfig {
     pub sample_rate: u32,
     /// A buffer-size request, in frames. Read the actual size from `Stream::info`.
     pub frames_per_buffer: u32,
-    /// The number of capture channels.
     pub input_channels: u16,
-    /// The number of playback channels.
     pub output_channels: u16,
     /// Connect JACK ports to physical ports in order. Ignored on macOS.
     pub auto_connect: bool,
@@ -136,7 +126,6 @@ impl StreamConfig {
 /// A configuration validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigError {
-    /// A sample rate must be positive.
     ZeroSampleRate,
     /// A buffer size must be in `1..=MAX_BUFFER_FRAMES`.
     BufferSize,
@@ -153,15 +142,11 @@ pub enum Operation {
     Enumerate,
     /// Read or request a device format.
     Configure,
-    /// Open the native stream.
     Open,
-    /// Start the stream.
     Start,
-    /// Stop the stream.
     Stop,
     /// Retire callbacks and release native resources.
     Retire,
-    /// Connect JACK ports.
     Connect,
     /// Obtain or join an audio workgroup.
     Workgroup,
@@ -194,18 +179,11 @@ pub enum Error {
     /// A JACK library operation failed.
     #[cfg(target_os = "linux")]
     Jack {
-        /// The operation that failed.
         operation: Operation,
-        /// The JACK error.
         source: jack::Error,
     },
     /// A `CoreAudio` or audio-workgroup operation failed.
-    Native {
-        /// The operation that failed.
-        operation: Operation,
-        /// The native status code.
-        status: i32,
-    },
+    Native { operation: Operation, status: i32 },
 }
 
 impl fmt::Display for Error {
@@ -242,14 +220,6 @@ impl std::error::Error for Error {
     }
 }
 
-/// A timestamp at the start of an audio block, in backend monotonic nanoseconds.
-/// JACK and `CoreAudio` have separate clock epochs. This is not wall-clock time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HostTimestamp {
-    /// Nanoseconds from the backend's monotonic clock epoch.
-    pub nanoseconds: u64,
-}
-
 /// A borrowed planar audio block. Playback samples start at zero.
 /// All channel slices have exactly `frames()` samples and cannot outlive the callback.
 pub struct AudioBlock<'a> {
@@ -257,7 +227,6 @@ pub struct AudioBlock<'a> {
     outputs: &'a mut [Vec<f32>],
     frames: usize,
     sample_time: u64,
-    host_timestamp: HostTimestamp,
 }
 
 impl AudioBlock<'_> {
@@ -265,11 +234,9 @@ impl AudioBlock<'_> {
     pub const fn frames(&self) -> usize {
         self.frames
     }
-    /// Returns the capture channel count.
     pub fn input_channels(&self) -> usize {
         self.inputs.len()
     }
-    /// Returns the playback channel count.
     pub fn output_channels(&self) -> usize {
         self.outputs.len()
     }
@@ -289,10 +256,6 @@ impl AudioBlock<'_> {
     /// It continues across stop/start and advances by the number of delivered frames.
     pub const fn sample_time(&self) -> u64 {
         self.sample_time
-    }
-    /// Returns the host timestamp for the first frame of this block.
-    pub const fn host_timestamp(&self) -> HostTimestamp {
-        self.host_timestamp
     }
 }
 
@@ -395,11 +358,9 @@ impl Counters {
     }
 }
 
-/// A latency range reported by the backend, in sample frames.
+/// A latency reported by the backend, in sample frames. Zero also means unknown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Latency {
-    /// The shortest reported latency.
-    pub minimum_frames: u32,
     /// The longest reported latency.
     pub maximum_frames: u32,
 }
@@ -407,15 +368,15 @@ pub struct Latency {
 /// Actual stream settings and reported directional latency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamInfo {
-    /// The selected backend device.
     pub device: DeviceId,
     /// The actual rate, in hertz.
     pub sample_rate: u32,
     /// The current buffer size, in frames. JACK can change this while running.
     pub frames_per_buffer: u32,
-    /// Capture latency reported by the backend. This excludes app DSP latency.
+    /// Capture latency reported by the backend: the port latency on JACK; the device,
+    /// safety-offset and stream latency on `CoreAudio`. This excludes app DSP latency.
     pub input_latency: Latency,
-    /// Playback latency reported by the backend. This excludes app DSP latency.
+    /// Playback latency, as for `input_latency`.
     pub output_latency: Latency,
 }
 
@@ -458,7 +419,8 @@ impl Stream {
     pub fn counters(&self) -> Counters {
         self.inner.counters()
     }
-    /// Obtains the device's I/O workgroup. Linux returns `Ok(None)`.
+    /// Obtains the device's I/O workgroup. Linux returns `Ok(None)`, and so does a
+    /// device without the workgroup property.
     /// This is a control-thread operation.
     ///
     /// # Errors
@@ -504,6 +466,7 @@ pub struct Workgroup {
 impl Workgroup {
     /// Joins the calling thread. Dropping the guard leaves on that same thread.
     /// Call this before starting the thread's real-time processing loop.
+    /// If the OS permits several memberships, leave them in reverse join order.
     ///
     /// # Errors
     /// Returns a native workgroup error if the thread cannot join.
@@ -560,6 +523,7 @@ impl Aggregate {
     /// This is a control-thread operation: it waits up to 2 s until the device is ready.
     /// The devices should run at one nominal rate already: a stream that requests
     /// another rate on the aggregate changes the rate of every member.
+    /// With no `others`, the aggregate has one device.
     ///
     /// # Errors
     /// Returns `WrongBackend` on Linux or for a JACK identifier, `DeviceUnavailable` for a
@@ -612,7 +576,8 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
 #[global_allocator]
 static TEST_ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
-/// Performance-core count on macOS, or None when the OS does not report it.
+/// Performance-core count on macOS (all physical cores on Intel), or None when the
+/// OS does not report it.
 /// Call this off the audio thread.
 pub fn performance_cores() -> Option<u16> {
     #[cfg(target_os = "macos")]
