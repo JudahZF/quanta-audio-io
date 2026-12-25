@@ -74,6 +74,9 @@ pub struct DeviceInfo {
 }
 
 /// Requested stream settings. JACK fixes the rate and buffer size at the server.
+///
+/// The default is the backend's default device at 48 kHz with 128 requested frames, no
+/// capture channels, two playback channels and `auto_connect` on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamConfig {
     /// A device identifier, or the backend's default device.

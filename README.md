@@ -71,7 +71,7 @@ fn main() -> Result<(), quanta_audio_io::Error> {
 }
 ```
 
-The rustdoc describes each item (`cargo doc --open`).
+The rustdoc has the API, its limits and its defaults (`cargo doc --open`).
 
 JACK owns its rate and buffer size. Opening at a different rate returns
 `Error::SampleRateMismatch`; change the server rate first. The requested buffer
