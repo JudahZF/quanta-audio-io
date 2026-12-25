@@ -108,8 +108,8 @@ pub(crate) mod macos {
 
     use crate::{
         AggregateMember, BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error,
-        FailureReason, HostTimestamp, Latency, Operation, PortNames, SampleRateRange, StreamConfig,
-        StreamInfo, buffers::Buffers,
+        FailureReason, Latency, Operation, PortNames, SampleRateRange, StreamConfig, StreamInfo,
+        buffers::Buffers,
     };
 
     const QA_FORMAT: i32 = -70_000;
@@ -234,12 +234,10 @@ pub(crate) mod macos {
         frames: u32,
         input_latency: u32,
         output_latency: u32,
-        has_input_latency: u32,
-        has_output_latency: u32,
         device_id: u32,
     }
 
-    type Render = extern "C" fn(*mut c_void, *const f32, *mut f32, u32, u64, u64);
+    type Render = extern "C" fn(*mut c_void, *const f32, *mut f32, u32, u64);
     type Overload = extern "C" fn(*mut c_void, u32);
     unsafe extern "C" {
         fn qa_audio_open(
@@ -302,7 +300,6 @@ pub(crate) mod macos {
         output: *mut f32,
         frames: u32,
         sample_time: u64,
-        host_time: u64,
     ) {
         if context.is_null() {
             return;
@@ -342,14 +339,9 @@ pub(crate) mod macos {
             }
         }
         state.counters.0.callbacks.fetch_add(1, Ordering::Relaxed);
-        state.buffers.process(
-            state.callback.as_mut(),
-            frames,
-            sample_time,
-            HostTimestamp {
-                nanoseconds: host_time,
-            },
-        );
+        state
+            .buffers
+            .process(state.callback.as_mut(), frames, sample_time);
         for (channel, plane) in state.buffers.outputs.iter().enumerate() {
             for (frame, sample) in plane[..frames].iter().enumerate() {
                 output[frame * state.outputs + channel] = *sample;
@@ -370,7 +362,6 @@ pub(crate) mod macos {
             }
             3 => counters.fail(FailureReason::DeviceLost),
             4 => counters.fail(FailureReason::FormatChanged),
-            5 => counters.fail(FailureReason::BufferTooLarge),
             _ => counters.fail(FailureReason::BackendFailure),
         }
     }
@@ -439,11 +430,6 @@ pub(crate) mod macos {
         })
     }
 
-    /// Enumerates `CoreAudio` devices without opening an audio unit.
-    /// Aggregates that this crate made are not listed; the user's own aggregates are.
-    ///
-    /// # Errors
-    /// Returns a native error if device or channel queries fail.
     pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, Error> {
         // SAFETY: C writes at most `capacity` IDs to the live list and one count.
         let ids =
@@ -621,17 +607,12 @@ pub(crate) mod macos {
     unsafe impl Send for Stream {}
 
     impl Stream {
-        /// Opens a stopped AUHAL stream with preallocated capture and planar storage.
-        ///
         /// Rate and buffer requests can change shared device settings. Failed setup
         /// does not roll them back. A duplex stream uses one physical device only.
-        /// # Errors
-        /// Returns a config, device, property acknowledgment, or unit setup error.
         pub(crate) fn open(
             config: StreamConfig,
             callback: Box<dyn Callback>,
         ) -> Result<Self, Error> {
-            config.validate()?;
             let device = match config.device {
                 None => 0,
                 Some(DeviceId::CoreAudio(device)) => device,
@@ -709,10 +690,7 @@ pub(crate) mod macos {
             Ok(stream)
         }
 
-        /// Starts callbacks. Calling this on an active stream has no effect.
-        ///
-        /// # Errors
-        /// Returns an error for a changed device format or a native start failure.
+        /// Fails when the device format changed since open.
         pub(crate) fn start(&mut self) -> Result<(), Error> {
             if let crate::StreamState::Failed(reason) = self.counters.snapshot().state {
                 return Err(Error::StreamFailed(reason));
@@ -736,11 +714,7 @@ pub(crate) mod macos {
             result
         }
 
-        /// Stops callbacks and waits for user code to leave the real-time thread.
-        ///
-        /// The callback object remains available for restart after a successful stop.
-        /// # Errors
-        /// Returns a native stop or quiescence error. Such a stream is terminal.
+        /// A stream is terminal after a failed stop.
         pub(crate) fn stop(&mut self) -> Result<(), Error> {
             let native = self
                 .native
@@ -777,8 +751,6 @@ pub(crate) mod macos {
             }
         }
 
-        /// Reads the current device format and directional hardware latency.
-        ///
         /// Returns the requested format with unknown latency if the device disappears.
         /// A live format change silences callbacks; open a new stream to accept it.
         pub(crate) fn info(&self) -> StreamInfo {
@@ -797,26 +769,15 @@ pub(crate) mod macos {
                 device: DeviceId::CoreAudio(raw.device_id),
                 sample_rate,
                 frames_per_buffer: raw.frames,
-                input_latency: if raw.has_input_latency != 0 {
-                    Latency {
-                        minimum_frames: raw.input_latency,
-                        maximum_frames: raw.input_latency,
-                    }
-                } else {
-                    Latency::default()
+                input_latency: Latency {
+                    maximum_frames: raw.input_latency,
                 },
-                output_latency: if raw.has_output_latency != 0 {
-                    Latency {
-                        minimum_frames: raw.output_latency,
-                        maximum_frames: raw.output_latency,
-                    }
-                } else {
-                    Latency::default()
+                output_latency: Latency {
+                    maximum_frames: raw.output_latency,
                 },
             }
         }
 
-        /// Returns a counter handle that can be read from any thread.
         pub(crate) fn counters(&self) -> Counters {
             self.counters.clone()
         }
@@ -826,15 +787,10 @@ pub(crate) mod macos {
             Err(Error::WrongBackend)
         }
 
-        /// Returns an empty JACK port list on macOS.
         pub(crate) fn port_names(&self) -> &PortNames {
             &self.names
         }
 
-        /// Returns the device's retained I/O workgroup, when supported.
-        ///
-        /// # Errors
-        /// Returns a native property error or a terminal stream error.
         pub(crate) fn workgroup(&self) -> Result<Option<crate::Workgroup>, Error> {
             self.try_workgroup()
                 .map(|group| group.map(|inner| crate::Workgroup { inner }))
@@ -882,12 +838,7 @@ pub(crate) mod macos {
         }
     }
     impl Workgroup {
-        /// Joins the current thread. Call this before starting real-time processing.
-        ///
-        /// The membership guard must be dropped on this thread. Joining allocates
-        /// native token storage, so this method is not a real-time operation.
-        /// # Errors
-        /// Returns an OS membership or token allocation error.
+        /// Joining allocates native token storage: this is not a real-time operation.
         pub(crate) fn join(&self) -> Result<Membership<'_>, Error> {
             let mut membership = std::ptr::null_mut();
             // SAFETY: The workgroup is live. C creates a token for the calling thread

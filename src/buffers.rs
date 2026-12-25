@@ -1,4 +1,4 @@
-use crate::{AudioBlock, Callback, HostTimestamp, MAX_BUFFER_FRAMES};
+use crate::{AudioBlock, Callback, MAX_BUFFER_FRAMES};
 
 /// Callback-owned planar storage. It is allocated only when the stream opens.
 pub(crate) struct Buffers {
@@ -19,13 +19,7 @@ impl Buffers {
         }
     }
 
-    pub(crate) fn process(
-        &mut self,
-        callback: &mut dyn Callback,
-        frames: usize,
-        sample_time: u64,
-        host_timestamp: HostTimestamp,
-    ) {
+    pub(crate) fn process(&mut self, callback: &mut dyn Callback, frames: usize, sample_time: u64) {
         debug_assert!(frames > 0 && frames <= MAX_BUFFER_FRAMES as usize);
         for output in &mut self.outputs {
             output[..frames].fill(0.0);
@@ -35,7 +29,6 @@ impl Buffers {
             outputs: &mut self.outputs,
             frames,
             sample_time,
-            host_timestamp,
         });
     }
 }
@@ -59,18 +52,8 @@ mod tests {
         let mut buffers = Buffers::new(crate::MAX_CHANNELS, crate::MAX_CHANNELS);
         let mut callback = FullWidthCheck;
         assert_no_alloc::assert_no_alloc(|| {
-            buffers.process(
-                &mut callback,
-                MAX_BUFFER_FRAMES as usize,
-                0,
-                HostTimestamp { nanoseconds: 0 },
-            );
-            buffers.process(
-                &mut callback,
-                1,
-                u64::from(MAX_BUFFER_FRAMES),
-                HostTimestamp { nanoseconds: 1 },
-            );
+            buffers.process(&mut callback, MAX_BUFFER_FRAMES as usize, 0);
+            buffers.process(&mut callback, 1, u64::from(MAX_BUFFER_FRAMES));
         });
     }
 
@@ -85,7 +68,6 @@ mod tests {
             assert_eq!(block.input(2), None);
             assert_eq!(block.output(2), None);
             assert_eq!(block.sample_time(), 17);
-            assert_eq!(block.host_timestamp().nanoseconds, 42);
             assert_eq!(block.output(0).unwrap(), &[0.0; 3]);
             assert_eq!(block.output(1).unwrap(), &[0.0; 3]);
             block.output(0).unwrap().copy_from_slice(&[7.0, 8.0, 9.0]);
@@ -99,10 +81,10 @@ mod tests {
         buffers.inputs[1][..3].copy_from_slice(&[4.0, 5.0, 6.0]);
         buffers.outputs[0].fill(99.0);
         buffers.outputs[1].fill(99.0);
-        buffers.process(&mut PlanarCheck, 3, 17, HostTimestamp { nanoseconds: 42 });
+        buffers.process(&mut PlanarCheck, 3, 17);
         assert_eq!(&buffers.outputs[0][..3], &[7.0, 8.0, 9.0]);
         assert_eq!(&buffers.outputs[1][..3], &[0.0; 3]);
         assert_eq!(buffers.outputs[0][3].to_bits(), 99.0_f32.to_bits());
-        buffers.process(&mut PlanarCheck, 3, 17, HostTimestamp { nanoseconds: 42 });
+        buffers.process(&mut PlanarCheck, 3, 17);
     }
 }
