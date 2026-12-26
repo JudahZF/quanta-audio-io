@@ -362,6 +362,7 @@ pub(crate) mod macos {
             }
             3 => counters.fail(FailureReason::DeviceLost),
             4 => counters.fail(FailureReason::FormatChanged),
+            5 => counters.fail(FailureReason::BufferTooLarge),
             _ => counters.fail(FailureReason::BackendFailure),
         }
     }
