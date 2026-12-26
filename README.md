@@ -1,7 +1,6 @@
 # quanta-audio-io
 
-Local audio device I/O for Quanta apps. Lambda uses it first; Superposition can
-use the same device layer later. The library is MIT OR Apache-2.0 licensed.
+Local audio device I/O for Quanta apps. Lambda and Superposition use it. The library is MIT OR Apache-2.0 licensed.
 It does not contain a mixer, plug-in host, network transport, or async runtime.
 
 ## Backends
@@ -72,18 +71,7 @@ fn main() -> Result<(), quanta_audio_io::Error> {
 }
 ```
 
-`enumerate_devices()` returns identifiers, stable UIDs, names, directional channel
-counts, known nominal rate ranges, and known buffer-size ranges. Persist
-`DeviceInfo::uid` and resolve it to a current `DeviceInfo::id` at show load.
-CoreAudio UIDs distinguish devices with identical names; object IDs remain valid
-only for the life of the device object. Linux uses the JACK server name
-(`JACK_DEFAULT_SERVER`, or `default`), not a hardware interface UID. Unknown
-discovery capabilities are empty or `None`.
-
-`StreamConfig` selects a device or the default, rate, requested buffer size,
-channel counts, and JACK auto-connect. The default is 48 kHz, 128 requested frames,
-no capture, two playback channels, and auto-connect enabled. Each direction can
-have up to 128 channels. Supported blocks have 1–8192 frames.
+The rustdoc has the API, its limits and its defaults (`cargo doc --open`).
 
 JACK owns its rate and buffer size. Opening at a different rate returns
 `Error::SampleRateMismatch`; change the server rate first. The requested buffer
@@ -122,8 +110,6 @@ the device, and the OS removes it when the process ends. `enumerate_devices()`
 does not list aggregates that this crate made. It still lists the user's own
 aggregate devices.
 
-- `clock` is the main sub-device. Core Audio corrects the drift of every other
-  device against it.
 - The channels are the clock's channels, then each other device's channels, in
   the order given. `members()` reports this order and each member's channel
   counts per direction. `create` reads them from the aggregate's real stream
@@ -131,30 +117,10 @@ aggregate devices.
 - Core Audio builds the device asynchronously. `create` waits up to 2 s for the
   stream layout to match the members, and returns a native `Aggregate` error
   (status -70002) if it does not.
-- Errors: `WrongBackend` for a JACK identifier (and on Linux), `DeviceUnavailable`
-  for a device object that is gone, and `Native { operation: Aggregate, .. }`
-  for a Core Audio failure. An empty `others` list makes an aggregate of one device.
-- All devices must already run at the same nominal rate. A stream on the
-  aggregate that requests another rate changes the rate of every member.
 - Drop every stream on the aggregate before the aggregate. Dropping the
   aggregate asks Core Audio to remove the device; this finishes after `drop`
   returns. If a stream is still running, its callbacks stop at once, but in one
   test its state changed to `Failed(DeviceLost)` only about 0.5 s later.
-
-`Stream::info()` reports directional latency in sample frames. This excludes
-application DSP latency. JACK reports port latency; CoreAudio reports device,
-safety-offset, and stream latency. A zero latency is also the fallback when a
-backend cannot provide latency, or when that direction is unused.
-
-`Stream::workgroup()` returns `Result<Option<Workgroup>, Error>`. `Ok(None)` means
-Linux or a missing device property; a query failure remains an error for host
-diagnostics. `Stream::real_time_priority()` reports JACK's real-time I/O priority,
-or `None` if real-time scheduling is disabled. macOS returns `None`; use its
-workgroup instead.
-`Workgroup::join_current_thread()` returns a thread-bound guard. Join before
-starting real-time processing and drop the guard on the same thread. If multiple
-memberships are permitted by the OS, leave in reverse join order. Linux membership
-is a no-op. Workgroup lookup and membership setup are control-plane operations.
 
 ## Real-time and ownership rules
 
@@ -163,8 +129,7 @@ is a no-op. Workgroup lookup and membership setup are control-plane operations.
 - `Callback: Send + 'static` receives bounded planar `f32` slices. Every output
   channel starts zeroed. Unwritten samples remain silent.
 - The sample-time counter starts at zero and continues across stop/start. It
-  advances by the number of delivered frames. Host timestamps are monotonic
-  nanoseconds with backend-specific epochs, not wall-clock time.
+  advances by the number of delivered frames.
 - Do not allocate, free, lock, block, perform I/O, or panic in a callback. A panic
   at the macOS C boundary aborts; the JACK adapter stops the client on a panic.
 - Callback buffers are prepared at open. Processing does not resize them.
@@ -215,10 +180,6 @@ QA_AGGREGATE_CLOCK_UID=BlackHole64ch_UID QA_AGGREGATE_OTHER_UID=NMAudioDevice_UI
   nix develop -c cargo test --test aggregate -- --ignored --nocapture
 ```
 
-It checks the member order and channel counts, that `enumerate_devices()` hides
-the aggregate, about 2 s of callbacks on all channels without a stream failure,
-and that the device object is gone after drop.
-
 ## Private JACK tests
 
 The ignored integration test needs `jackd`. Run it explicitly inside the shell.
@@ -227,29 +188,9 @@ The ignored integration test needs `jackd`. Run it explicitly inside the shell.
 nix develop -c env CARGO_TARGET_DIR=/tmp/lambda-target/quanta-audio-io cargo test -- --include-ignored
 ```
 
-The test starts `jackd` with a dummy driver, 96 kHz, 64-frame buffers, and a unique
-`qa-test-<pid>` server name. A child test process receives `JACK_DEFAULT_SERVER`;
-the parent process never changes its environment. The test never connects to,
-reconfigures, or stops the user's server. Its guard sends SIGTERM to its own
-server and waits up to five seconds for exit, including test failure. This lets
-JACK2 release one of its eight server-registry slots. SIGKILL is only a timeout
-fallback; a forced exit is reported as a test failure. The server-exit check also
-uses SIGTERM: clients still receive the same shutdown callback as a server death,
-without leaving a registry slot occupied.
-
-Checks include server-owned format, rate mismatch errors, no auto-connect,
-sample-exact self-loop feedback with one block of delay, stop/restart and callback
-retirement, physical port ordering and reported latency, buffer-size changes,
-server shutdown while running and after stop, stable server UIDs, failed-open
-control-thread drop, and allocation-free processing across the JACK adapter thread
-(after its first user callback), not only inside user code. Unit tests check config
-bounds, planar slice bounds and zeroing, failure latching, and full-width planar
-processing under an allocation-checking allocator.
+The test starts its own private `jackd` with a dummy driver. It never touches the
+user's server.
 
 For PipeWire, the server quantum still controls callback size. Configure the
 PipeWire graph's rate and quantum outside this library, then verify `Stream::info()`.
 This crate does not override global PipeWire settings.
-
-`performance_cores()` reads the macOS performance-core count off the audio
-thread. It uses `hw.perflevel0.physicalcpu` on Apple Silicon and falls back to
-`hw.physicalcpu` on Intel. It returns `None` on Linux or when the query fails.

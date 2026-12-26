@@ -8,8 +8,8 @@ use std::{
 };
 
 use crate::{
-    BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error, FailureReason, HostTimestamp,
-    Latency, MAX_BUFFER_FRAMES, Operation, PortNames, SampleRateRange, StreamConfig, StreamInfo,
+    BufferSizeRange, Callback, Counters, DeviceId, DeviceInfo, Error, FailureReason, Latency,
+    MAX_BUFFER_FRAMES, Operation, PortNames, SampleRateRange, StreamConfig, StreamInfo,
     StreamState, Workgroup, buffers::Buffers, ffi::Notifications,
 };
 use jack::{
@@ -90,7 +90,7 @@ struct Handler {
 }
 
 impl jack::ProcessHandler for Handler {
-    fn process(&mut self, client: &Client, scope: &ProcessScope) -> Control {
+    fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
         // Acquire the epoch before the state. A new epoch publishes the stopped state.
         let stop_epoch = self.stop.requested.load(Ordering::Acquire);
         let frames = scope.n_frames() as usize;
@@ -112,17 +112,8 @@ impl jack::ProcessHandler for Handler {
         for (port, buffer) in self.inputs.iter().zip(&mut self.buffers.inputs) {
             buffer[..frames].copy_from_slice(port.as_slice(scope));
         }
-        let microseconds = scope
-            .cycle_times()
-            .map_or_else(|_| client.time(), |time| time.current_usecs);
-        self.buffers.process(
-            self.callback.as_mut(),
-            frames,
-            self.sample_time,
-            HostTimestamp {
-                nanoseconds: microseconds.saturating_mul(1000),
-            },
-        );
+        self.buffers
+            .process(self.callback.as_mut(), frames, self.sample_time);
         for (port, buffer) in self.outputs.iter_mut().zip(&self.buffers.outputs) {
             port.as_mut_slice(scope).copy_from_slice(&buffer[..frames]);
         }
@@ -365,8 +356,7 @@ impl Stream {
             ] {
                 for name in names {
                     if let Some(port) = client.port_by_name(name) {
-                        let (minimum, maximum) = port.get_latency_range(mode);
-                        latency.minimum_frames = latency.minimum_frames.max(minimum);
+                        let (_, maximum) = port.get_latency_range(mode);
                         latency.maximum_frames = latency.maximum_frames.max(maximum);
                     }
                 }

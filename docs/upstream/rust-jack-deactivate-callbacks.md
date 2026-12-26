@@ -184,48 +184,7 @@ Tested on Linux x86_64, jack2 1.9.22 with the dummy driver:
   `messages_in_midi_ports_are_forwarded` sometimes hangs, with and without
   the patch (once in 7 runs each).
 
-```diff
---- a/src/client/callbacks.rs
-+++ b/src/client/callbacks.rs
-@@ -488,18 +488,32 @@
- ///
- /// This is mostly for use within the jack crate itself.
- ///
-+/// It clears every callback that `CallbackContext::register_callbacks` sets,
-+/// so that JACK keeps no pointer to a `CallbackContext` after it is freed.
-+/// The info-shutdown callback matters most: JACK calls it when the server
-+/// stops, also for a client that is no longer active.
-+///
- /// Returns `Err(Error::CallbackDeregistrationError)` on failure.
- ///
- /// # Unsafe
- ///
- /// * Uses ffi calls, be careful.
--///
--/// # TODO
--///
--/// * Implement correctly. Freezes on my system. Maybe this makes sense now? it doesn't disturb my program
-+/// * `client` must be inactive: JACK refuses to change the callbacks of an
-+///   active client.
- pub unsafe fn clear_callbacks(client: *mut j::jack_client_t) -> Result<(), Error> {
--    j::jack_set_thread_init_callback(client, None, std::ptr::null_mut());
--    j::jack_set_process_callback(client, None, std::ptr::null_mut());
-+    let null = std::ptr::null_mut();
-+    j::jack_set_thread_init_callback(client, None, null);
-+    j::jack_on_info_shutdown(client, None, null);
-+    j::jack_set_process_callback(client, None, null);
-+    j::jack_set_sync_callback(client, None, null);
-+    j::jack_set_freewheel_callback(client, None, null);
-+    j::jack_set_buffer_size_callback(client, None, null);
-+    j::jack_set_sample_rate_callback(client, None, null);
-+    j::jack_set_client_registration_callback(client, None, null);
-+    j::jack_set_port_registration_callback(client, None, null);
-+    j::jack_set_port_connect_callback(client, None, null);
-+    j::jack_set_graph_order_callback(client, None, null);
-+    j::jack_set_xrun_callback(client, None, null);
-     Ok(())
- }
-```
+Diff: `0001-clear-all-callbacks.patch`.
 
 Not covered: PipeWire's JACK library (`pipewire-jack`). I tested jack2 only.
 
