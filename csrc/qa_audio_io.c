@@ -218,7 +218,7 @@ static OSStatus qa_render_callback(void *reference, AudioUnitRenderActionFlags *
     uint32_t reason = atomic_load_explicit(&audio->invalidated, memory_order_acquire);
     if (reason != 0) goto finish;
     if (frames != audio->frames) {
-        reason = frames > QA_MAX_FRAMES ? 5 : 4;
+        reason = frames == 0 || frames > QA_MAX_FRAMES ? 5 : 4;
         atomic_store_explicit(&audio->invalidated, reason, memory_order_release);
         audio->overload(audio->telemetry_context, reason);
         goto finish;
